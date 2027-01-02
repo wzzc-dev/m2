@@ -200,6 +200,9 @@ test "or patterns: literals, constructors and nested branches" {
 
 ///|
 test "or patterns: branches must bind the same names" {
+  // `Or` cases split into one case per alternative at extraction,
+  // so a name bound by only one alternative is unbound in the
+  // other alternative's body.
   let opt_mismatch =
     #|fn f(o : Option[Int]) -> Int {
     #|  match o {
@@ -207,9 +210,7 @@ test "or patterns: branches must bind the same names" {
     #|    Some(b) => b
     #|  }
     #|}
-  expect_failure(
-    opt_mismatch, "or-pattern branches must bind the same names in match",
-  )
+  expect_failure(opt_mismatch, "unknown variable 'a'")
   let pair_mismatch =
     #|fn f(p : (Int, Int)) -> Int {
     #|  match p {
@@ -217,9 +218,7 @@ test "or patterns: branches must bind the same names" {
     #|    _ => 0
     #|  }
     #|}
-  expect_failure(
-    pair_mismatch, "or-pattern branches must bind the same names in match",
-  )
+  expect_failure(pair_mismatch, "unknown variable 'a'")
 }
 
 ///|

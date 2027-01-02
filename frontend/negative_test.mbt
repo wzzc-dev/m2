@@ -360,6 +360,9 @@ test "errors: unsupported patterns and match guards" {
   expect_failure(
     range_bound_var, "range pattern bound 'lo' must be a literal or '_'",
   )
+  // `Or` cases split into one case per alternative at extraction,
+  // so a name bound by only one alternative is unbound in the
+  // other alternative's body.
   let or_bind_mismatch =
     #|fn f(x : Option[Int]) -> Int {
     #|  match x {
@@ -367,9 +370,7 @@ test "errors: unsupported patterns and match guards" {
     #|    Some(b) => b
     #|  }
     #|}
-  expect_failure(
-    or_bind_mismatch, "or-pattern branches must bind the same names in match",
-  )
+  expect_failure(or_bind_mismatch, "unknown variable 'a'")
   // Aliased patterns bind the whole scrutinee and are supported
   // now (see `spalias_test.mbt`); a bare `0 as y` on an `Int`
   // scrutinee compiles.

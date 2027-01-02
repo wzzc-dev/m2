@@ -21107,6 +21107,21 @@ fn check_expr_mut_try(
       let mut saw_false = false
       let last_index = cases.length() - 1
       let seen_variants : Array[String] = []
+      // Per-element variant coverage for a tuple scrutinee: a case
+      // that covers every variant of every enum element (each
+      // element either catch-all, or a constructor pattern with
+      // catch-all payloads) proves exhaustiveness without a
+      // catch-all case, e.g. `(Some(h) | None, Some(h) | None)`.
+      let tuple_element_seen : Array[Array[String]] = []
+      let tuple_element_covered : Array[Bool] = []
+      match scrutinee_ty {
+        TyTuple(elem_tys) =>
+          for _ in elem_tys {
+            tuple_element_seen.push([])
+            tuple_element_covered.push(false)
+          }
+        _ => ()
+      }
       for i, case_ in cases {
         let pattern = case_.pattern
         check_pattern(pattern, scrutinee_ty, ctx)
@@ -21123,6 +21138,17 @@ fn check_expr_mut_try(
                 )
               }
             }
+          _ => ()
+        }
+        match (scrutinee_ty, case_.guard_) {
+          (TyTuple(elem_tys), None) =>
+            record_tuple_element_coverage(
+              pattern,
+              elem_tys,
+              tuple_element_seen,
+              tuple_element_covered,
+              ctx,
+            )
           _ => ()
         }
         // Duplicate / coverage bookkeeping only counts unguarded
@@ -21357,10 +21383,38 @@ fn check_expr_mut_try(
               }
             }
           }
-          TyTuple(_) =>
-            raise FrontendError(
-              "match on a tuple must end with a wildcard '_' or binding catch-all pattern",
-            )
+          TyTuple(elem_tys) => {
+            // Structural exhaustiveness: every element that is an
+            // enum must have all of its variants covered by the
+            // unguarded cases; non-enum elements need no variant
+            // bookkeeping (a catch-all element pattern already
+            // matched them, and a non-catchall element leaves the
+            // position-dependent bookkeeping inconclusive, so
+            // fall back to the catch-all requirement below).
+            let mut structural = elem_tys.length() > 0
+            for j, elem_ty in elem_tys {
+              match elem_ty {
+                TyEnum(enum_name) =>
+                  match ctx.enums.get(enum_name) {
+                    Some(decl) =>
+                      for variant in decl.variants {
+                        if !tuple_element_seen[j].contains(variant.name) {
+                          structural = false
+                        }
+                      }
+                    None => structural = false
+                  }
+                _ => if !tuple_element_covered[j] {
+                  structural = false
+                }
+              }
+            }
+            if !structural {
+              raise FrontendError(
+                "match on a tuple must end with a wildcard '_' or binding catch-all pattern",
+              )
+            }
+          }
           TyArray(_) =>
             raise FrontendError(
               "match on an Array must end with a wildcard '_' or binding catch-all pattern",
@@ -37615,6 +37669,30 @@ fn is_catchall_pattern(pattern : SubPattern) -> Bool {
       }
       true
     }
+    // A record pattern that lists fields with catchall payloads
+    // matches every value of the struct (the `..` open form
+    // matches values with extra fields too), so it is catchall
+    // for coverage purposes.
+    SPRecord(entries, _) => {
+      let mut index = 0
+      while index < entries.length() {
+        if !is_catchall_pattern(entries[index].1) {
+          return false
+        }
+        index = index + 1
+      }
+      true
+    }
+    SPMap(entries, _) => {
+      let mut index = 0
+      while index < entries.length() {
+        if !is_catchall_pattern(entries[index].1) {
+          return false
+        }
+        index = index + 1
+      }
+      true
+    }
     // A string spread fixes specific code units, so it narrows the
     // scrutinee and never counts as catchall.
     SPStringSpread(_) => false
@@ -37713,6 +37791,92 @@ fn record_variant_coverage_in_or(
     SPOr(branches) =>
       for branch in branches {
         record_variant_coverage_in_or(branch, scrutinee_ty, seen, local, ctx)
+      }
+    _ => ()
+  }
+}
+
+///|
+/// Record per-element variant coverage for a tuple scrutinee:
+/// an unguarded `SPTuple` case whose element patterns are
+/// catchall (wildcard/binding/alias-of-catchall, or constructor
+/// patterns with catchall payloads) contributes the canonical
+/// variant names it matches at each enum position. Non-enum
+/// positions are marked covered by a catchall element pattern.
+/// Only whole-tuple cases contribute: a top-level case that is
+/// not an `SPTuple` (a wildcard/binding, which sets `catch_all`
+/// separately) needs no bookkeeping.
+fn record_tuple_element_coverage(
+  pattern : SubPattern,
+  elem_tys : Array[Ty],
+  seen : Array[Array[String]],
+  covered : Array[Bool],
+  ctx : CheckCtx,
+) -> Unit raise FrontendError {
+  match pattern {
+    SPTuple(subpats) =>
+      if subpats.length() == elem_tys.length() {
+        for j, subpat in subpats {
+          // A disjunction that is itself exhaustive for an enum
+          // element (e.g. `Some(..) | None`) covers the position
+          // even when one branch's payload is narrowed: the
+          // position is covered when every variant of the element
+          // enum is already seen for it, or when the branch is a
+          // catchall.
+          if is_catchall_pattern(subpat) {
+            covered[j] = true
+          }
+          record_element_variant(subpat, elem_tys[j], seen[j], ctx)
+          match elem_tys[j] {
+            TyEnum(enum_name) =>
+              match ctx.enums.get(enum_name) {
+                Some(decl) => {
+                  let mut all_seen = true
+                  for variant in decl.variants {
+                    if !seen[j].contains(variant.name) {
+                      all_seen = false
+                    }
+                  }
+                  if all_seen {
+                    covered[j] = true
+                  }
+                }
+                None => ()
+              }
+            _ => ()
+          }
+        }
+      }
+    _ => ()
+  }
+}
+
+///|
+/// Record the variants one tuple-element pattern covers (when
+/// the element type is an enum and the pattern is a catchall
+/// constructor). Recurses through `SPOr` so a disjunction of
+/// constructors contributes each branch's variant.
+fn record_element_variant(
+  pattern : SubPattern,
+  elem_ty : Ty,
+  seen : Array[String],
+  ctx : CheckCtx,
+) -> Unit raise FrontendError {
+  match pattern {
+    SPOr(branches) =>
+      for branch in branches {
+        record_element_variant(branch, elem_ty, seen, ctx)
+      }
+    SPConstr(variant, _) if is_catchall_pattern(pattern) =>
+      match elem_ty {
+        TyEnum(enum_name) => {
+          let _ = enum_name
+          let canonical = canonical_variant_name(variant, elem_ty, ctx)
+          if !seen.contains(canonical) {
+            seen.push(canonical)
+          }
+        }
+        _ => ()
       }
     _ => ()
   }

@@ -4553,6 +4553,45 @@ fn extract_pattern_constant(
 }
 
 ///|
+/// Resolve the internal name of a constructor pattern's variant.
+/// A qualified constructor pattern names its enum through
+/// `extra_info`: `TypeName(@alias.Enum)` (local variant spelling)
+/// or `TypeNameWithConstrPackage(type_name, pkg)`
+/// (`@alias.Enum::Variant` / `@alias.Enum::@pkg.Variant`). The
+/// variant is resolved by the enum it qualifies: a qualified type
+/// spelling (`@alias.Enum::Variant`, or a bare `Enum::Variant`
+/// after `using @alias { type Enum }`) picks the namespace of the
+/// resolved type name; `@pkg.Variant` names the package directly.
+/// A bare `Variant` keeps the spelling it was written with (a
+/// `using @pkg { Variant }` binding is rewritten to the mangled
+/// name later, once the imported surface is known; an unbound
+/// bare name resolves against the local namespace at typecheck).
+fn constr_pattern_name(
+  constr : @syntax.Constructor,
+  loc : @basic.Location,
+  ctx : ExtractCtx,
+) -> String raise FrontendError {
+  match constr.extra_info {
+    TypeName(type_name) => {
+      let resolved = resolve_type_name(type_name.name, ctx, type_name.loc)
+      variant_name_for_type(resolved, constr.name.name)
+    }
+    TypeNameWithConstrPackage(type_name~, pkg~) => {
+      let resolved = resolve_type_name(type_name.name, ctx, type_name.loc)
+      let _ = pkg
+      variant_name_for_type(resolved, constr.name.name)
+    }
+    Package(pkg) =>
+      resolve_qualified_variant(ctx, pkg, constr.name.name, loc)
+    // A bare variant pattern: inside an imported package it is
+    // the package's own variant, prefixed like the declaration;
+    // in the importing package it keeps its spelling for the
+    // surface-aware `using` rewrite.
+    _ => prefix_variant_name(constr.name.name, ctx)
+  }
+}
+
+///|
 fn extract_pattern(
   pattern : @syntax.Pattern,
   ctx : ExtractCtx,
@@ -4636,37 +4675,7 @@ fn extract_pattern(
       // plain `SPConstr` with only the written argument patterns,
       // which the checker validates against the variant's arity.
       let _ = is_open
-      // A qualified constructor pattern names its enum through
-      // `extra_info`: `TypeName(@alias.Enum)` (local variant
-      // spelling) or `TypeNameWithConstrPackage(type_name, pkg)`
-      // (`@alias.Enum::Variant` / `@alias.Enum::@pkg.Variant`).
-      // The variant is resolved by the enum it qualifies: a
-      // qualified type spelling (`@alias.Enum::Variant`, or a bare
-      // `Enum::Variant` after `using @alias { type Enum }`) picks
-      // the namespace of the resolved type name; `@pkg.Variant`
-      // names the package directly. A bare `Variant` keeps the
-      // spelling it was written with (a `using @pkg { Variant }`
-      // binding is rewritten to the mangled name later, once the
-      // imported surface is known; an unbound bare name resolves
-      // against the local namespace at typecheck).
-      let name = match constr.extra_info {
-        TypeName(type_name) => {
-          let resolved = resolve_type_name(type_name.name, ctx, type_name.loc)
-          variant_name_for_type(resolved, constr.name.name)
-        }
-        TypeNameWithConstrPackage(type_name~, pkg~) => {
-          let resolved = resolve_type_name(type_name.name, ctx, type_name.loc)
-          let _ = pkg
-          variant_name_for_type(resolved, constr.name.name)
-        }
-        Package(pkg) =>
-          resolve_qualified_variant(ctx, pkg, constr.name.name, loc)
-        // A bare variant pattern: inside an imported package it is
-        // the package's own variant, prefixed like the declaration;
-        // in the importing package it keeps its spelling for the
-        // surface-aware `using` rewrite.
-        _ => prefix_variant_name(constr.name.name, ctx)
-      }
+      let name = constr_pattern_name(constr, loc, ctx)
       let arg_pats : Array[SubPattern] = []
       match args {
         Some(arg_list) =>
@@ -4775,14 +4784,14 @@ fn extract_pattern(
       SPRanged(lo_pat, hi_pat, inclusive_hi)
     }
     With(loc~, ..) =>
-      // `with` bindings are only handled by the `extract_case`
-      // `Or`-branch split (see `extract_with_branch_case`), which
-      // extracts the inner pattern directly. Any other position
-      // (nested in a tuple/constructor/array pattern, or a bare
-      // `with` case) has no sibling branch to supply the name, so
-      // it is rejected rather than silently dropping the binding.
+      // Match cases are expanded by `extract_case` through
+      // `expand_pattern_withs`, which splits every `with` clause
+      // into its own case. Any other position (a `let` pattern,
+      // a guard, or any pattern not reached through a case) has
+      // no sibling combination to supply the name, so it is
+      // rejected rather than silently dropping the binding.
       raise error_at(
-        loc, "pattern-with clauses are only supported as or-pattern branches in the subset",
+        loc, "pattern-with clauses are only supported in match cases in the subset",
       )
     SpecialConstr(binder~, args~, loc~) => {
       // `v128le(p)` / `v128be(p)` parse as `SpecialConstr`
@@ -4957,6 +4966,7 @@ fn pattern_bound_names(pattern : @syntax.Pattern) -> Array[String] {
       }
       names
     }
+    With(pat~, ..) => pattern_bound_names(pat)
     _ => []
   }
 }
@@ -5288,87 +5298,379 @@ fn extract_rev_pipe_general(
 
 ///|
 /// Extract one match case, expanding a top-level `Or` whose
-/// branches carry `with` clauses into one case per branch. A
-/// `with` binding becomes an `SLet` around the case body, so the
-/// name is bound to the `with` expression exactly when that
-/// branch matches (the other branches bind it from their own
-/// pattern). A `With` without an enclosing `Or` (or an `Or`
-/// branch that is not a `With`) is rejected: the `with` default
-/// would have no sibling branch to supply the name.
+/// Extract one match case, expanding every `with` clause in the
+/// pattern (at any nesting depth) into one case per combination:
+/// a `with` binding becomes an `SLet` around the case body, so
+/// the name is bound to the `with` expression exactly when that
+/// combination matches (the other combinations bind it from
+/// their own pattern). Patterns without `with` extract as a
+/// single case, unchanged.
 fn extract_case(
   case_ : @syntax.Case,
   ctx : ExtractCtx,
 ) -> Array[SubMatchCase] raise FrontendError {
-  match case_.pattern {
-    @syntax.Or(pat1~, pat2~, loc~) => {
-      let branches : Array[@syntax.Pattern] = [pat1]
-      collect_or_patterns(pat2, branches)
-      let mut has_with = false
-      for branch in branches {
-        match branch {
-          @syntax.With(..) => has_with = true
-          _ => ()
-        }
-      }
-      if !has_with {
-        [extract_single_case(case_, ctx)]
-      } else {
-        let cases : Array[SubMatchCase] = []
-        for branch in branches {
-          cases.push(extract_with_branch_case(case_, branch, loc, ctx))
-        }
-        cases
-      }
-    }
-    @syntax.With(loc~, ..) =>
-      raise error_at(
-        loc, "pattern-with clauses are only supported inside an or-pattern in the subset",
-      )
-    _ => [extract_single_case(case_, ctx)]
+  let expanded = expand_pattern_withs(case_.pattern, ctx)
+  let cases : Array[SubMatchCase] = []
+  for (pattern, with_bindings) in expanded {
+    cases.push(extract_expanded_case(case_, pattern, with_bindings, ctx))
   }
+  cases
 }
 
 ///|
-/// Flatten a right-associative parser `Or` chain into `branches`,
-/// in source order.
-fn collect_or_patterns(
+/// Expand a parser pattern into `(SubPattern, with-bindings)`
+/// combinations, one per choice at each `with` site: a `with`
+/// clause supplies its default binding for the combination in
+/// which its inner pattern is taken, and a pattern with no
+/// `with` anywhere yields a single combination with no bindings.
+/// `Or` branches combine independently (the cartesian product
+/// of their combinations), so a `with` nested inside a tuple
+/// element, a constructor argument, an array/record/map element
+/// or a range endpoint expands alongside its siblings instead
+/// of being rejected.
+fn expand_pattern_withs(
   pattern : @syntax.Pattern,
-  branches : Array[@syntax.Pattern],
-) -> Unit {
-  match pattern {
-    @syntax.Or(pat1~, pat2~, ..) => {
-      branches.push(pat1)
-      collect_or_patterns(pat2, branches)
-    }
-    _ => branches.push(pattern)
-  }
-}
-
-///|
-/// Extract one `Or` branch of a `with`-carrying case. A plain
-/// branch keeps its own bindings; a `With` branch extracts its
-/// inner pattern and wraps the case body in `SLet` bindings for
-/// each `with` entry (in source order), so the bound name is
-/// visible to the body and the guard exactly when this branch
-/// matches.
-fn extract_with_branch_case(
-  case_ : @syntax.Case,
-  branch : @syntax.Pattern,
-  loc : @basic.Location,
   ctx : ExtractCtx,
-) -> SubMatchCase raise FrontendError {
-  let (pattern, with_bindings) = match branch {
+) -> Array[(SubPattern, Array[(String, SubExpr)])] raise FrontendError {
+  match pattern {
     @syntax.With(pat~, bindings~, ..) => {
       let extracted : Array[(String, SubExpr)] = []
       for (binder, expr) in bindings.to_array() {
         extracted.push((binder.name, extract_expr(expr, ctx)))
       }
-      (extract_pattern(pat, ctx), extracted)
+      let inner = expand_pattern_withs(pat, ctx)
+      let combined : Array[(SubPattern, Array[(String, SubExpr)])] = []
+      for (sub, sub_bindings) in inner {
+        combined.push((sub, sub_bindings + extracted))
+      }
+      combined
     }
-    _ => (extract_pattern(branch, ctx), [])
+    @syntax.Or(pat1~, pat2~, ..) => {
+      // Alternatives, not independent dimensions: a case matches
+      // either side, so the combinations are the union of both
+      // sides' expansions. (The cartesian product applies only
+      // across sibling positions of a tuple/constructor/record,
+      // where each position independently picks an alternative.)
+      // Each combination becomes its own case, so a `with` in
+      // one side never shares a case with the other side's
+      // bindings.
+      expand_pattern_withs(pat1, ctx) + expand_pattern_withs(pat2, ctx)
+    }
+    @syntax.Tuple(pats~, loc~) => {
+      let elements : Array[@syntax.Pattern] = []
+      for pat in pats.to_array() {
+        elements.push(pat)
+      }
+      let expanded = expand_pattern_seq(elements, 0, ctx, [([], [])])
+      let combined : Array[(SubPattern, Array[(String, SubExpr)])] = []
+      for (subs, bindings) in expanded {
+        if subs.length() < 2 {
+          raise error_at(
+            loc,
+            "tuple patterns need at least two elements in the subset, got \{subs.length()}",
+          )
+        }
+        combined.push((SPTuple(subs), bindings))
+      }
+      combined
+    }
+    @syntax.Alias(pat~, alias_~, ..) => {
+      let inner = expand_pattern_withs(pat, ctx)
+      let expanded : Array[(SubPattern, Array[(String, SubExpr)])] = []
+      for (sub, bindings) in inner {
+        expanded.push((SPAlias(sub, alias_.name), bindings))
+      }
+      expanded
+    }
+    @syntax.Constr(constr~, args~, is_open~, loc~) => {
+      let _ = is_open
+      let name = constr_pattern_name(constr, loc, ctx)
+      let arg_pats : Array[@syntax.Pattern] = []
+      match args {
+        Some(arg_list) =>
+          for arg in arg_list.to_array() {
+            arg_pats.push(arg.pat)
+          }
+        None => ()
+      }
+      let expanded = expand_pattern_seq(arg_pats, 0, ctx, [([], [])])
+      let combined : Array[(SubPattern, Array[(String, SubExpr)])] = []
+      for (subs, bindings) in expanded {
+        if (constr.name.name == "v128le" || constr.name.name == "v128be") &&
+          subs.length() == 1 {
+          combined.push((SPV128Load(constr.name.name == "v128le", subs[0]), bindings))
+        } else if numeric_view_pattern(constr.name.name) && subs.length() == 1 {
+          combined.push((SPNumLoad(constr.name.name, subs[0]), bindings))
+        } else if ctx.valtype_tuples.contains(name) {
+          let arity = ctx.valtype_tuples.get(name).unwrap().length()
+          if subs.length() != arity {
+            raise error_at(
+              loc,
+              "'\{constr.name.name}' pattern expects \{arity} field(s) in the subset, got \{subs.length()}",
+            )
+          }
+          combined.push((SPTuple(subs), bindings))
+        } else {
+          combined.push((SPConstr(name, subs), bindings))
+        }
+      }
+      combined
+    }
+    @syntax.Array(pats~, loc~) => expand_array_withs(pats, loc, ctx)
+    @syntax.Record(fields~, is_closed~, ..) =>
+      expand_record_withs(fields.to_array(), 0, ctx, [([], [])], is_closed)
+    @syntax.Map(elems~, is_closed~, ..) =>
+      expand_map_withs(elems.to_array(), 0, ctx, [([], [])], is_closed)
+    @syntax.Range(lhs~, rhs~, kind~, loc~) => {
+      let (lo, hi, inclusive_hi) = match kind {
+        Inclusive =>
+          (expand_pattern_withs(lhs, ctx), expand_pattern_withs(rhs, ctx), true)
+        InclusiveMissingEqual =>
+          (expand_pattern_withs(lhs, ctx), expand_pattern_withs(rhs, ctx), true)
+        Exclusive =>
+          (expand_pattern_withs(lhs, ctx), expand_pattern_withs(rhs, ctx), false)
+        InclusiveReverse =>
+          (expand_pattern_withs(rhs, ctx), expand_pattern_withs(lhs, ctx), true)
+        ExclusiveReverse =>
+          (expand_pattern_withs(rhs, ctx), expand_pattern_withs(lhs, ctx), false)
+      }
+      let combined : Array[(SubPattern, Array[(String, SubExpr)])] = []
+      for (lo_pat, lo_bindings) in lo {
+        for (hi_pat, hi_bindings) in hi {
+          combined.push((
+            SPRanged(lo_pat, hi_pat, inclusive_hi),
+            lo_bindings + hi_bindings,
+          ))
+        }
+      }
+      combined
+    }
+    @syntax.SpecialConstr(binder~, args~, loc~) => {
+      let arg_pats : Array[@syntax.Pattern] = []
+      for arg in args.to_array() {
+        arg_pats.push(arg.pat)
+      }
+      if arg_pats.length() != 1 {
+        raise error_at(
+          loc, "constructor patterns are not supported in the subset",
+        )
+      }
+      let expanded = expand_pattern_withs(arg_pats[0], ctx)
+      let combined : Array[(SubPattern, Array[(String, SubExpr)])] = []
+      for (sub, bindings) in expanded {
+        if binder.name == "v128le" || binder.name == "v128be" {
+          combined.push((SPV128Load(binder.name == "v128le", sub), bindings))
+        } else if numeric_view_pattern(binder.name) {
+          combined.push((SPNumLoad(binder.name, sub), bindings))
+        } else {
+          raise error_at(
+            loc, "constructor patterns are not supported in the subset",
+          )
+        }
+      }
+      combined
+    }
+    _ => [(extract_pattern(pattern, ctx), [])]
   }
-  let bound = pattern_bound_names(branch)
+}
+
+///|
+/// Expand a sequence of sub-patterns (tuple elements, constructor
+/// arguments) into the cartesian product of their expansions.
+/// Each combination carries the expanded sub-patterns in source
+/// order and every `with` binding from its parts.
+fn expand_pattern_seq(
+  pats : Array[@syntax.Pattern],
+  index : Int,
+  ctx : ExtractCtx,
+  acc : Array[(Array[SubPattern], Array[(String, SubExpr)])],
+) -> Array[(Array[SubPattern], Array[(String, SubExpr)])] raise FrontendError {
+  if index >= pats.length() {
+    return acc
+  }
+  let expanded = expand_pattern_withs(pats[index], ctx)
+  let next : Array[(Array[SubPattern], Array[(String, SubExpr)])] = []
+  for (subs, bindings) in acc {
+    for (sub, sub_bindings) in expanded {
+      next.push((subs + [sub], bindings + sub_bindings))
+    }
+  }
+  expand_pattern_seq(pats, index + 1, ctx, next)
+}
+
+///|
+/// Expand an array pattern's `Closed`/`Open` item lists, carrying
+/// `StringSpread` items through as-is and expanding `Pattern`
+/// items (the cartesian product of prefix then suffix).
+fn expand_array_withs(
+  pats : @syntax.ArrayPatterns,
+  loc : @basic.Location,
+  ctx : ExtractCtx,
+) -> Array[(SubPattern, Array[(String, SubExpr)])] raise FrontendError {
+  match pats {
+    Closed(items) => {
+      let expanded = expand_array_items(items.to_array(), 0, ctx, [([], [])])
+      let combined : Array[(SubPattern, Array[(String, SubExpr)])] = []
+      for (subs, bindings) in expanded {
+        combined.push((SPArray(subs, [], None), bindings))
+      }
+      combined
+    }
+    Open(prefix, suffix, binder) => {
+      let head = expand_array_items(prefix.to_array(), 0, ctx, [([], [])])
+      let tail = expand_array_items(suffix.to_array(), 0, ctx, [([], [])])
+      let rest_name = match binder {
+        Binder(b) => Some(b.name)
+        BinderAs(b) => Some(b.name)
+        Underscore | NoBinder => None
+      }
+      let combined : Array[(SubPattern, Array[(String, SubExpr)])] = []
+      for (h, h_bindings) in head {
+        for (t, t_bindings) in tail {
+          combined.push((
+            SPArray(h, t, rest_name),
+            h_bindings + t_bindings,
+          ))
+        }
+      }
+      combined
+    }
+  }
+}
+
+///|
+/// Expand one `ArrayPattern` item list: `Pattern` items expand
+/// recursively, `StringSpread` items pass through, and the
+/// byte/const spreads stay rejected (as in `extract_pattern`).
+fn expand_array_items(
+  items : Array[@syntax.ArrayPattern],
+  index : Int,
+  ctx : ExtractCtx,
+  acc : Array[(Array[SubPattern], Array[(String, SubExpr)])],
+) -> Array[(Array[SubPattern], Array[(String, SubExpr)])] raise FrontendError {
+  if index >= items.length() {
+    return acc
+  }
+  let next : Array[(Array[SubPattern], Array[(String, SubExpr)])] = []
+  match items[index] {
+    Pattern(pat) =>
+      for (subs, bindings) in acc {
+        for (sub, sub_bindings) in expand_pattern_withs(pat, ctx) {
+          next.push((subs + [sub], bindings + sub_bindings))
+        }
+      }
+    StringSpread(str~, loc~) => {
+      let units = decode_string_literal(str, loc) catch {
+        FrontendError(message) => raise error_at(loc, message)
+      }
+      for (subs, bindings) in acc {
+        next.push((subs + [SPStringSpread(units)], bindings))
+      }
+    }
+    BytesSpread(loc~, ..) | ConstSpread(loc~, ..) =>
+      raise error_at(
+        loc, "byte/const spread elements in array patterns are not supported in the subset",
+      )
+  }
+  expand_array_items(items, index + 1, ctx, next)
+}
+
+///|
+/// Expand record-pattern fields into the cartesian product of
+/// their expansions, preserving the enclosing pattern's
+/// `is_closed` flag (open patterns with `..` stay open).
+fn expand_record_withs(
+  fields : Array[@syntax.FieldPat],
+  index : Int,
+  ctx : ExtractCtx,
+  acc : Array[(Array[(String, SubPattern)], Array[(String, SubExpr)])],
+  is_closed : Bool,
+) -> Array[(SubPattern, Array[(String, SubExpr)])] raise FrontendError {
+  if index >= fields.length() {
+    let combined : Array[(SubPattern, Array[(String, SubExpr)])] = []
+    for (entries, bindings) in acc {
+      combined.push((SPRecord(entries, is_closed), bindings))
+    }
+    return combined
+  }
+  let field = fields[index]
+  let next : Array[(Array[(String, SubPattern)], Array[(String, SubExpr)])] = []
+  for (entries, bindings) in acc {
+    for (sub, sub_bindings) in expand_pattern_withs(field.pattern, ctx) {
+      next.push((
+        entries + [(field.label.name, sub)],
+        bindings + sub_bindings,
+      ))
+    }
+  }
+  expand_record_withs(fields, index + 1, ctx, next, is_closed)
+}
+
+///|
+/// Expand map-pattern entries into the cartesian product of
+/// their expansions, preserving the enclosing pattern's
+/// `is_closed` flag.
+fn expand_map_withs(
+  elems : Array[@syntax.MapPatElem],
+  index : Int,
+  ctx : ExtractCtx,
+  acc : Array[(Array[(Array[Int32], SubPattern)], Array[(String, SubExpr)])],
+  is_closed : Bool,
+) -> Array[(SubPattern, Array[(String, SubExpr)])] raise FrontendError {
+  if index >= elems.length() {
+    let combined : Array[(SubPattern, Array[(String, SubExpr)])] = []
+    for (entries, bindings) in acc {
+      combined.push((SPMap(entries, is_closed), bindings))
+    }
+    return combined
+  }
+  let elem = elems[index]
+  let key = match elem.key {
+    String(text) => decode_string_literal(text, elem.key_loc)
+    _ =>
+      raise error_at(
+        elem.key_loc, "map pattern keys must be string literals in the subset",
+      )
+  }
+  let next : Array[(Array[(Array[Int32], SubPattern)], Array[(String, SubExpr)])] = []
+  for (entries, bindings) in acc {
+    for (sub, sub_bindings) in expand_pattern_withs(elem.pat, ctx) {
+      next.push((
+        entries + [(key, sub)],
+        bindings + sub_bindings,
+      ))
+    }
+  }
+  expand_map_withs(elems, index + 1, ctx, next, is_closed)
+}
+
+///|
+/// Extract one expanded combination of a match case: bind the
+/// pattern's names while extracting the guard and body, then
+/// wrap the body in `SLet` bindings for each `with` entry (in
+/// source order), so the bound name is visible to the body and
+/// the guard exactly when this combination matches. The
+/// pattern's own names are pushed before the guard so a `with`
+/// expression may refer to them, mirroring the previous
+/// `Or`-branch handling.
+fn extract_expanded_case(
+  case_ : @syntax.Case,
+  pattern : SubPattern,
+  with_bindings : Array[(String, SubExpr)],
+  ctx : ExtractCtx,
+) -> SubMatchCase raise FrontendError {
+  // The expanded pattern's bound names come from the source
+  // pattern minus the `with` defaults: `pattern_bound_names`
+  // on the original (unexpanded) pattern includes inner
+  // bindings of every alternative, which over-approximates
+  // the single combination. Collect from the expanded
+  // `SubPattern` instead, which names exactly this
+  // combination's bindings.
+  let bound = subpattern_bound_names(pattern)
   for name in bound {
+    ctx.bound_names.push(name)
+  }
+  for (name, _) in with_bindings {
     ctx.bound_names.push(name)
   }
   let guard_ = match case_.guard_ {
@@ -5376,8 +5678,8 @@ fn extract_with_branch_case(
     None => None
   }
   let mut body = extract_expr(case_.body, ctx)
-  // Wrap innermost-first so the first `with` entry is the outermost
-  // binding, matching source order.
+  // Wrap innermost-first so the first `with` entry is the
+  // outermost binding, matching source order.
   let mut i = with_bindings.length()
   while i > 0 {
     i = i - 1
@@ -5385,7 +5687,7 @@ fn extract_with_branch_case(
     body = SLet(name, None, value, body)
   }
   let mut j = 0
-  while j < bound.length() {
+  while j < bound.length() + with_bindings.length() {
     let _ = ctx.bound_names.pop()
     j = j + 1
   }
@@ -5393,29 +5695,71 @@ fn extract_with_branch_case(
 }
 
 ///|
-/// Extract a case whose pattern is not an `Or` with `with`
-/// clauses: extract the pattern, bind its names while extracting
-/// the guard and body, then restore the bound-name stack.
-fn extract_single_case(
-  case_ : @syntax.Case,
-  ctx : ExtractCtx,
-) -> SubMatchCase raise FrontendError {
-  let pattern = extract_pattern(case_.pattern, ctx)
-  let bound = pattern_bound_names(case_.pattern)
-  for name in bound {
-    ctx.bound_names.push(name)
+/// Names bound by an expanded `SubPattern`, in binding order.
+/// `SPOr` branches must agree on the bound set (checked by
+/// typecheck); the names of the first branch are the set.
+/// `with` defaults are not pattern bindings and never appear
+/// here (they are carried separately by `extract_expanded_case`).
+fn subpattern_bound_names(pattern : SubPattern) -> Array[String] {
+  match pattern {
+    SPBind(name) => [name]
+    SPAlias(_, name) => [name]
+    SPConstr(_, args) => {
+      let names : Array[String] = []
+      for arg in args {
+        push_all_names(names, subpattern_bound_names(arg))
+      }
+      names
+    }
+    SPTuple(elems) => {
+      let names : Array[String] = []
+      for elem in elems {
+        push_all_names(names, subpattern_bound_names(elem))
+      }
+      names
+    }
+    SPArray(head, tail, rest) => {
+      let names : Array[String] = []
+      for elem in head {
+        push_all_names(names, subpattern_bound_names(elem))
+      }
+      for elem in tail {
+        push_all_names(names, subpattern_bound_names(elem))
+      }
+      match rest {
+        Some(name) => names.push(name)
+        None => ()
+      }
+      names
+    }
+    SPRecord(entries, _) => {
+      let names : Array[String] = []
+      for (_, sub) in entries {
+        push_all_names(names, subpattern_bound_names(sub))
+      }
+      names
+    }
+    SPMap(entries, _) => {
+      let names : Array[String] = []
+      for (_, sub) in entries {
+        push_all_names(names, subpattern_bound_names(sub))
+      }
+      names
+    }
+    SPRanged(lo, hi, _) => {
+      let names : Array[String] = []
+      push_all_names(names, subpattern_bound_names(lo))
+      push_all_names(names, subpattern_bound_names(hi))
+      names
+    }
+    SPOr(branches) =>
+      match branches {
+        [] => []
+        [first, ..] => subpattern_bound_names(first)
+      }
+    SPV128Load(_, sub) | SPNumLoad(_, sub) => subpattern_bound_names(sub)
+    _ => []
   }
-  let guard_ = match case_.guard_ {
-    Some(guard_expr) => Some(extract_expr(guard_expr, ctx))
-    None => None
-  }
-  let body = extract_expr(case_.body, ctx)
-  let mut i = 0
-  while i < bound.length() {
-    let _ = ctx.bound_names.pop()
-    i = i + 1
-  }
-  { pattern, guard_, body, }
 }
 
 ///|

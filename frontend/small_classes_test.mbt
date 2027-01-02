@@ -253,7 +253,7 @@ test "pattern-with: Result unwrap_or with default" {
 }
 
 ///|
-test "pattern-with: bare with (no or) is rejected" {
+test "pattern-with: bare with (no or) binds its default" {
   let source =
     #|fn f(x : Int32?) -> Int32 {
     #|  match x {
@@ -261,20 +261,45 @@ test "pattern-with: bare with (no or) is rejected" {
     #|    Some(v) => v
     #|  }
     #|}
-  expect_failure(
-    source, "pattern-with clauses are only supported inside an or-pattern in the subset",
-  )
+    #|fn main() -> Int32 { f(None) }
+  let ir = small_ir(source)
+  assert_has(ir, "define i32 @f(ptr %x)")
 }
 
 ///|
-test "pattern-with: with inside a tuple pattern is rejected" {
+test "pattern-with: with inside a tuple pattern expands per element" {
   let source =
     #|fn f(x : (Int32?, Int32)) -> Int32 {
     #|  match x {
     #|    (Some(v), _) | ((None with v = 42), _) => v
     #|  }
     #|}
-  expect_failure(
-    source, "pattern-with clauses are only supported as or-pattern branches in the subset",
-  )
+    #|fn main() -> Int32 { f((Some(0), 0)) }
+  let ir = small_ir(source)
+  assert_has(ir, "define i32 @f(ptr %x)")
+}
+
+///|
+test "pattern-with: nested with in a tuple of records (height_ge shape)" {
+  // Mirrors core sorted_map's `height_ge`: a `with` default nested
+  // inside both tuple elements and a record pattern, in an `Or`
+  // inside each tuple slot.
+  let source =
+    #|struct Node {
+    #|  height : Int
+    #|  value : Int
+    #|}
+    #|fn height_ge(x1 : Node?, x2 : Node?) -> Bool {
+    #|  match (x1, x2) {
+    #|    (
+    #|      Some({ height: h1, .. })
+    #|      | (None with h1 = 0),
+    #|      Some({ height: h2, .. })
+    #|      | (None with h2 = 0),
+    #|    ) => h1 >= h2
+    #|  }
+    #|}
+    #|fn main() -> Int { if height_ge(None, None) { 1 } else { 0 } }
+  let ir = small_ir(source)
+  assert_has(ir, "define i1 @height_ge(ptr %x1, ptr %x2)")
 }
