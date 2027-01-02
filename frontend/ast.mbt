@@ -11189,9 +11189,19 @@ fn extract_fun(
           None
         }
         None =>
-          raise error_at(
-            loc, "external/embedded function stubs are not supported in the subset",
-          )
+          // Any other stub shape (`= "module" "name"` `Import`
+          // stubs for JS/WASI/`__moonbit_*` platforms, `extern
+          // "js"`/`extern "wasm"` `Embedded` stubs, and wasm
+          // `(func ...)` text stubs) is extracted like a
+          // `declare fn`: the signature registers and the body
+          // comes from a cfg-gated implementation of the same
+          // name elsewhere in the package (core `float/round_js.mbt`
+          // vs `round_nonjs.mbt`, `math/*_js.mbt` vs
+          // `*_nonjs.mbt`). When no implementation is extracted
+          // (per-file compile, or the importer's target), the
+          // stub lowers to a default return, exactly like
+          // `DeclNone`.
+          None
       }
     DeclNone =>
       // A `declare fn` stub (core `bytes_find.mbt`): the signature

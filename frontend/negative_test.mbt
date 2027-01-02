@@ -106,11 +106,13 @@ test "errors: unsupported function declarations and modifiers" {
   assert_has(ir3, "declare void @foo(i32)")
   // A bare `declare fn` is now released as a no-body stub whose
   // body comes from a cfg-gated implementation (see
-  // new_exposed_test.mbt); the remaining `DeclStubs` shapes stay
-  // rejected.
-  expect_failure(
-    "fn foo() -> Int = \"embedded\"", "external/embedded function stubs are not supported in the subset",
-  )
+  // new_exposed_test.mbt); non-`extern "C"` `DeclStubs` shapes
+  // (platform `Import` / `extern "js"` / wasm text stubs) are
+  // released the same way: the signature registers and, with no
+  // implementation extracted, the stub lowers to a default
+  // return.
+  let ir4 = ir_of("fn foo() -> Int = \"embedded\"")
+  assert_has(ir4, "define i32 @foo()")
   expect_failure(
     "fn f(x) -> Int { 0 }", "parameter 'x' needs an explicit type annotation in the subset",
   )

@@ -38050,10 +38050,18 @@ fn check_program(
   let stubs : Array[SubFunc] = []
   let implemented_names : Map[String, Bool] = Map([])
   for func in program.funcs {
+    // A platform stub (`= "module" "name"`, `extern "js"`, wasm
+    // text) whose name is already declared by an earlier
+    // declaration of the same package (core `float/round.mbt`
+    // before `round_js.mbt` before `round_wasm.mbt`, all
+    // declaring `Float::trunc`) is dropped: the first
+    // declaration wins and the stub contributes nothing.
+    let mut skip_stub = false
     if func.body is None {
-      stub_names.set(func.name, true)
       if sigs.contains(func.name) {
-        raise FrontendError("duplicate function definition '\{func.name}'")
+        skip_stub = true
+      } else {
+        stub_names.set(func.name, true)
       }
     } else if sigs.contains(func.name) && !stub_names.contains(func.name) {
       raise FrontendError("duplicate function definition '\{func.name}'")
@@ -38061,6 +38069,9 @@ fn check_program(
       // Implementation of a previously declared stub: keep the
       // stub's registered signature, check the body below.
       implemented_names.set(func.name, true)
+    }
+    if skip_stub {
+      continue
     }
     let param_tys : Array[Ty] = []
     for pair in func.params {

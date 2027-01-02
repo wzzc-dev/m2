@@ -206,14 +206,34 @@ test "fma: other extern C stubs are accepted as declares" {
 }
 
 ///|
-test "fma: extern js stubs stay rejected" {
-  expect_failure(
+test "platform stubs lower to a default return, implementation supersedes" {
+  // A non-`extern "C"` stub (core `math/*_js.mbt` `= "Math" "sin"`,
+  // `extern "js"`, wasm `(func ...)` text) is extracted as a
+  // no-body stub whose signature registers; a cfg-gated
+  // implementation of the same name later in the package
+  // supersedes it, and a duplicate stub after a body is dropped.
+  let ir = ir_of(
     (
       #|extern "js" fn js_index_of(s : String, sub : String) -> Int = "indexOf"
       #|fn use_js(s : String) -> Int { js_index_of(s, "x") }
     ),
-    "external/embedded function stubs are not supported in the subset",
   )
+  assert_has(ir, "define i32 @js_index_of(ptr %s, ptr %sub)")
+  let ir2 = ir_of(
+    (
+      #|fn sin(x : Double) -> Double = "Math" "sin"
+      #|fn sin(x : Double) -> Double { x }
+      #|fn use_sin(x : Double) -> Double { sin(x) }
+    ),
+  )
+  assert_has(ir2, "define double @sin(double %x)")
+  let ir3 = ir_of(
+    (
+      #|fn sin(x : Double) -> Double { x }
+      #|fn sin(x : Double) -> Double = "Math" "sin"
+    ),
+  )
+  assert_has(ir3, "define double @sin(double %x)")
 }
 
 ///|
