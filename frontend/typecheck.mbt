@@ -26997,6 +26997,7 @@ fn instantiate_func(func : SubFunc, values : Array[Ty]) -> SubFunc {
     is_pub: func.is_pub,
     intrinsic: func.intrinsic,
     receiver: func.receiver,
+    method_aliases: func.method_aliases,
     extern_symbol: func.extern_symbol,
     is_async: func.is_async,
     nocancel_: func.nocancel_,
@@ -28459,6 +28460,7 @@ fn check_impl_with_name(
     is_pub: false,
     intrinsic: None,
     receiver,
+    method_aliases: [],
     extern_symbol: None,
     is_async: false,
     nocancel_: false,
@@ -29581,6 +29583,7 @@ fn builtin_stringbuilder_funcs() -> Array[SubFunc] {
     is_async: false,
     nocancel_: false,
     self_mutable: false,
+    method_aliases: [],
     receiver: Some("StringBuilder"),
   }
   let write_string = {
@@ -29605,6 +29608,7 @@ fn builtin_stringbuilder_funcs() -> Array[SubFunc] {
     is_async: false,
     nocancel_: false,
     self_mutable: false,
+    method_aliases: [],
     receiver: Some("StringBuilder"),
   }
   let write_char = {
@@ -29629,6 +29633,7 @@ fn builtin_stringbuilder_funcs() -> Array[SubFunc] {
     is_async: false,
     nocancel_: false,
     self_mutable: false,
+    method_aliases: [],
     receiver: Some("StringBuilder"),
   }
   let to_string = {
@@ -29646,6 +29651,7 @@ fn builtin_stringbuilder_funcs() -> Array[SubFunc] {
     is_async: false,
     nocancel_: false,
     self_mutable: false,
+    method_aliases: [],
     receiver: Some("StringBuilder"),
   }
   // `reset` clears the accumulated string (core keeps spare
@@ -29665,6 +29671,7 @@ fn builtin_stringbuilder_funcs() -> Array[SubFunc] {
     is_async: false,
     nocancel_: false,
     self_mutable: false,
+    method_aliases: [],
     receiver: Some("StringBuilder"),
   }
   [make, write_string, write_char, to_string, reset]
@@ -29752,6 +29759,7 @@ fn builtin_hasher_funcs() -> Array[SubFunc] {
       is_async: false,
       nocancel_: false,
       self_mutable: false,
+      method_aliases: [],
       receiver: Some("Hasher"),
     }
   }
@@ -29782,6 +29790,7 @@ fn builtin_hasher_funcs() -> Array[SubFunc] {
     is_async: false,
     nocancel_: false,
     self_mutable: false,
+    method_aliases: [],
     receiver: Some("Hasher"),
   }
   let combine_uint = hasher_fn(
@@ -36266,6 +36275,7 @@ fn check_program_with_imports(
       is_pub: func.is_pub,
       intrinsic: func.intrinsic,
       receiver: func.receiver,
+      method_aliases: func.method_aliases,
       extern_symbol: func.extern_symbol,
       is_async: func.is_async,
       nocancel_: func.nocancel_,
@@ -38921,6 +38931,16 @@ fn check_program(
           raise FrontendError("duplicate builtin method '\{key}'")
         }
         builtin_methods.set(key, func)
+        // `#alias(name)` spellings register the same declaration
+        // under the alias, so dot calls in the alias form
+        // (`x.union(...)` for `FixedArray::merge`) dispatch to it.
+        for alias_ in func.method_aliases {
+          let alias_key = builtin_method_key(recv, alias_)
+          if builtin_methods.contains(alias_key) {
+            raise FrontendError("duplicate builtin method '\{alias_key}'")
+          }
+          builtin_methods.set(alias_key, func)
+        }
       }
       None => ()
     }
@@ -39202,6 +39222,7 @@ fn check_program(
         is_pub: instance.is_pub,
         intrinsic: instance.intrinsic,
         receiver: instance.receiver,
+        method_aliases: instance.method_aliases,
         extern_symbol: instance.extern_symbol,
         is_async: instance.is_async,
         nocancel_: instance.nocancel_,

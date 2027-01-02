@@ -405,6 +405,29 @@ test "two-argument .insert() on a FixedArray dispatches to declared Type::insert
   assert_has(ir, "call ptr @FixedArray__insert(ptr")
 }
 
+test "two-argument .union() on a FixedArray dispatches to declared Type::merge" {
+  // Core `immut/hashmap` `HashMap::merge`'s inner `go` calls
+  // `children1.union(children2, go)`: a two-argument `union` on a
+  // `FixedArray` is the declared `FixedArray::merge` (aliased
+  // `union`), not the single-argument `HashSet` algebra form.
+  let source =
+    #|struct Node {
+    #|  value : Int
+    #|}
+    #|#alias(union)
+    #|pub fn FixedArray::merge(
+    #|  self : FixedArray[Node], other : FixedArray[Node], f : (Node, Node) -> Node,
+    #|) -> FixedArray[Node] {
+    #|  self
+    #|}
+    #|pub fn merge_children(a : FixedArray[Node], b : FixedArray[Node]) -> FixedArray[Node] {
+    #|  a.union(b, (x : Node, y : Node) => x)
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define ptr @merge_children(ptr %a, ptr %b)")
+  assert_has(ir, "call ptr @FixedArray__merge(ptr")
+}
+
 test "#alias spelling resolves to the aliased Type::method declaration" {
   // Core `immut/vector` declares `pub fn[A] Vector::Vector`
   // with `#alias(from_array)`: `Vector::from_array(values)`

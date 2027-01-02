@@ -1368,6 +1368,13 @@ priv struct SubFunc {
   /// signature is restricted to scalar shapes (see
   /// `check_extern_c_shape`).
   extern_symbol : String?
+  /// Identifier aliases declared by `#alias(name)` on a
+  /// `Type::method` declaration (core's `HashMap::merge` carries
+  /// `#alias(union)`): typecheck registers the method under each
+  /// alias spelling too, so a dot call `x.union(...)` dispatches
+  /// to the aliased declaration. Empty for plain functions and
+  /// `#intrinsic` declarations.
+  method_aliases : Array[String]
   /// Declared `async fn`: the function may suspend. Lowering
   /// treats it like an ordinary function whose returns are
   /// funnelled through `mb_async_finish` (see `lower_function`);
@@ -10039,10 +10046,16 @@ fn extract_expr(
                   loc, "labelled/optional arguments are not supported in the subset",
                 )
             }
-          } else if method_name.name == "union" ||
+          } else if (method_name.name == "union" ||
             method_name.name == "intersection" ||
             method_name.name == "difference" ||
-            method_name.name == "symmetric_difference" {
+            method_name.name == "symmetric_difference") &&
+            args.length() == 1 {
+            // The single-argument `HashSet` algebra forms. A
+            // multi-argument `union` belongs to a declared method
+            // on a user type (core's `FixedArray::merge`, aliased
+            // `union`) and falls through to the generic
+            // `SMethodCall` dispatch below.
             if args.length() != 1 {
               raise error_at(
                 loc, "'.{method_name.name}()' takes exactly one argument in the subset",
@@ -11949,6 +11962,11 @@ fn extract_fun(
     intrinsic: None,
     self_mutable: false,
     receiver,
+    method_aliases: if receiver is Some(_) {
+      alias_names_of(fun_decl)
+    } else {
+      []
+    },
     extern_symbol,
     is_async: fun_decl.is_async is Some(_),
     nocancel_: fun_decl.nocancel_ is Some(_),
@@ -17895,6 +17913,7 @@ fn extract_intrinsic_fun(
     // their synthesized bodies (`SToString` etc.) instead of
     // recursing into the declaration itself.
     receiver: intrinsic_receiver,
+    method_aliases: [],
     extern_symbol: None,
     is_async: false,
     nocancel_: false,
@@ -18166,6 +18185,7 @@ fn extract_inline_prim_fun(
     // primitives such as `UInt32::trunc_double(val : Double)`
     // only ever resolve through the qualified spelling).
     receiver: recv,
+    method_aliases: [],
     extern_symbol: None,
     is_async: fun_decl.is_async is Some(_),
     nocancel_: fun_decl.nocancel_ is Some(_),
