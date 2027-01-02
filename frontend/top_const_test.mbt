@@ -45,6 +45,21 @@ test "top_const: integer division and modulo fold (division by zero rejected)" {
   expect_failure("const X : Int = 1 % 0", "constant initializer supports only")
 }
 
+test "top_const: UInt shift keeps a plain Int amount" {
+  // Core `immut/internal/path` derives `HEAD_TAG` from a `UInt`
+  // mask shifted by a computed `Int` amount.
+  let source =
+    #|const SEGMENT_LENGTH : Int32 = 5
+    #|const SEGMENT_NUM : Int32 = 32 / SEGMENT_LENGTH
+    #|const HEAD_TAG : UInt32 = 0xffffffffU << (SEGMENT_LENGTH * SEGMENT_NUM)
+    #|fn use_tag() -> UInt {
+    #|  HEAD_TAG
+    #|}
+  let ir = ir_of(source)
+  assert_not_has(ir, "HEAD_TAG")
+  assert_has(ir, "1073741824")
+}
+
 ///|
 test "top_const: const referencing a later const folds (forward reference)" {
   let source =

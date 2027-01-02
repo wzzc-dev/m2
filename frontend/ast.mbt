@@ -16336,8 +16336,14 @@ fn fold_const_expr_typed(
               // A plain `Int` literal coerces to the other
               // operand's integer width (`RADIX : UInt64 = 1 <<
               // RADIX_BIT_LEN` then `RADIX_MASK = RADIX - 1`:
-              // the `1` is a `UInt64`, not an `Int`).
-              let (left, right) = match (left, right) {
+              // the `1` is a `UInt64`, not an `Int`). Shifts are
+              // exempt: the right operand of `<<`/`>>` is always
+              // a plain `Int` amount, never the left operand's
+              // width (`0xffffffffU << (SEGMENT_LENGTH *
+              // SEGMENT_NUM)` keeps an `SIntLit` amount).
+              let (left, right) = if op_name == "<<" || op_name == ">>" {
+                (left, right)
+              } else { match (left, right) {
                 (SIntLit(v), SInt64Lit(_)) => (SInt64Lit(v.to_int64()), right)
                 (SInt64Lit(_), SIntLit(v)) => (left, SInt64Lit(v.to_int64()))
                 (SIntLit(v), SUInt64Lit(_)) => (SUInt64Lit(v.to_uint64()), right)
@@ -16349,7 +16355,7 @@ fn fold_const_expr_typed(
                 (SIntLit(v), SUIntLit(_)) => (SUIntLit(v.to_uint()), right)
                 (SUIntLit(_), SIntLit(v)) => (left, SUIntLit(v.to_uint()))
                 _ => (left, right)
-              }
+                } }
               match (op_name, left, right) {
                 ("+", SIntLit(a), SIntLit(b)) => Folded(SIntLit(a + b))
                 ("-", SIntLit(a), SIntLit(b)) => Folded(SIntLit(a - b))
