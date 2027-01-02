@@ -8375,6 +8375,8 @@ fn Lowerer::lower_expr(
     TEGet(target, index) => self.lower_get(target, index, env, mut_env, loops)
     TEFixedArrayMake(len, init, elem_ty) =>
       self.lower_fixed_array_make(len, init, elem_ty, env, mut_env, loops)
+    TEArrayMake(len, init, elem_ty) =>
+      self.lower_array_make(len, init, elem_ty, env, mut_env, loops)
     TEUninitMake(len, elem_ty) =>
       self.lower_uninit_make(len, elem_ty, env, mut_env, loops)
     TEArrayUninitMake(len, elem_ty) =>
@@ -26169,6 +26171,35 @@ fn Lowerer::lower_fixed_array_make(
   self.builder.setInsertPoint(merge_bb)
   self.drop_value(elem_ty, init_value)
   Some(result_ptr)
+}
+
+///|
+/// Lower `Array::make(length, init)`: the `FixedArray::make` fill
+/// loop, wrapped in a fresh `Array[T]` shell.
+fn Lowerer::lower_array_make(
+  self : Lowerer,
+  len : TypedExpr,
+  init : TypedExpr,
+  elem_ty : ResTy,
+  env : Map[String, &@IR.Value],
+  mut_env : Map[String, &@IR.Value],
+  loops : Array[LoopTarget],
+) -> &@IR.Value? raise {
+  match self.lower_fixed_array_make(len, init, elem_ty, env, mut_env, loops) {
+    Some(result_ptr) => {
+      // The count was already clamped inside
+      // `lower_fixed_array_make` for its own loop; re-clamp the
+      // same length expression here (it emits its own two-way
+      // branch) so the shell's `len` field agrees with the
+      // payload size, without threading the clamped value out.
+      let len_value = self.lower_as_value(
+        len, env, mut_env, loops, "'Array::make' length",
+      )
+      let count = self.clamp_fixed_array_length(len_value)
+      Some(self.make_array_shell(result_ptr, count))
+    }
+    None => None
+  }
 }
 
 ///|

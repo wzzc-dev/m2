@@ -998,6 +998,11 @@ priv enum SubExpr {
   /// only accepts non-raising closures (the same restriction as
   /// `FixedArray::makei`).
   SArrayMakei(SubExpr, SubExpr)
+  /// `Array::make(len, init)` (core): an `Array[T]` of `len`
+  /// copies of `init`; `len <= 0` yields the empty array. The
+  /// element type comes from `expected` (annotation or call
+  /// context), falling back to the initializer's type.
+  SArrayMake(SubExpr, SubExpr)
   /// `FixedArray::from_array(xs)` (core): an independent
   /// `FixedArray[T]` copy of an `Array[T]` (or `ArrayView` /
   /// `MutArrayView` / `FixedArray` source).
@@ -6552,6 +6557,14 @@ fn extract_expr(
                 }
               } else if bare_receiver == "Array" {
                 match method_name.name {
+                  "make" => {
+                    if arguments.length() != 2 {
+                      raise error_at(
+                        loc, "'Array::make' takes exactly two arguments in the subset",
+                      )
+                    }
+                    SArrayMake(arguments[0], arguments[1])
+                  }
                   "makei" => {
                     if arguments.length() != 2 {
                       raise error_at(

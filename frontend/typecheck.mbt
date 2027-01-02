@@ -328,6 +328,10 @@ priv enum TeKind {
   /// `i` in `0..<len`; `len <= 0` yields the empty array. The
   /// element type rides along.
   TEArrayMakei(TypedExpr, TypedExpr, ResTy)
+  /// `Array::make(len, init)` — `len` copies of `init`;
+  /// `len <= 0` yields the empty array. The element type rides
+  /// along (the lowering needs it to pick the payload kind).
+  TEArrayMake(TypedExpr, TypedExpr, ResTy)
   /// `FixedArray::from_array(xs)` — independent copy of an
   /// `Array`/`ArrayView`/`MutArrayView`/`FixedArray` source.
   TEFixedArrayFromArray(TypedExpr, ResTy)
@@ -5390,6 +5394,10 @@ fn collect_break_types(
       sub(len)
       sub(fun)
     }
+    TEArrayMake(len, init, _) => {
+      sub(len)
+      sub(init)
+    }
     TEFixedArrayFromArray(target_expr, _) => sub(target_expr)
     TEArrayFromFixedArray(target_expr, _) => sub(target_expr)
     TEIsEmpty(target_expr) => sub(target_expr)
@@ -6532,6 +6540,8 @@ fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
       expr_contains_break_to(len, target) || expr_contains_break_to(fun, target)
     SArrayMakei(len, fun) =>
       expr_contains_break_to(len, target) || expr_contains_break_to(fun, target)
+    SArrayMake(len, init) =>
+      expr_contains_break_to(len, target) || expr_contains_break_to(init, target)
     SFixedArrayFromArray(target_expr) =>
       expr_contains_break_to(target_expr, target)
     SArrayFromFixedArray(target_expr) =>
@@ -16641,6 +16651,48 @@ fn check_expr_mut_try(
       require_int(len_typed.ty, "'Array::unsafe_make_uninit' length")
       mk(TEArrayUninitMake(len_typed, elem_ty), ResArray(elem_ty))
     }
+    SArrayMake(len, init) => {
+      // `Array::make(len, init)`: `len` copies of `init`. The
+      // element type comes from the `expected` `Array[T]` context
+      // (annotation / return type); without one it is inferred
+      // from the initializer. A non-`Array` outer `expected`
+      // (e.g. `Unit` from a statement position) is not a type
+      // context for this constructor and is ignored.
+      let elem_ty = match expected {
+        Some(ResArray(elem)) => Some(elem)
+        _ => None
+      }
+      let len_typed = check_expr_mut_try(
+        len,
+        env,
+        mut_env,
+        loops,
+        sigs,
+        ret_ty,
+        generic,
+        records,
+        seen,
+        effects,
+        resume_ty,
+        ctx,
+        None,
+        in_try,
+      )
+      require_int(len_typed.ty, "'Array::make' length")
+      let init_typed = check_expr_mut_try(
+        init, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+        resume_ty, ctx, elem_ty, in_try,
+      )
+      let elem_res = match elem_ty {
+        Some(elem) => elem
+        None => init_typed.ty
+      }
+      expect_res(init_typed.ty, elem_res, "initial value of 'Array::make'")
+      mk(
+        TEArrayMake(len_typed, init_typed, elem_res),
+        ResArray(elem_res),
+      )
+    }
     SFixedArrayMakei(len, fun) => {
       // `FixedArray::makei(len, f)`: element `i` is `f(i)`. The
       // element type comes from the `expected` `FixedArray[T]`
@@ -26019,6 +26071,10 @@ fn collect_free_vars(
       collect_free_vars(len, bound, out)
       collect_free_vars(fun, bound, out)
     }
+    SArrayMake(len, init) => {
+      collect_free_vars(len, bound, out)
+      collect_free_vars(init, bound, out)
+    }
     SFixedArrayFromArray(target) => collect_free_vars(target, bound, out)
     SArrayFromFixedArray(target) => collect_free_vars(target, bound, out)
     SIsEmpty(target) => collect_free_vars(target, bound, out)
@@ -28364,6 +28420,9 @@ fn typed_expr_uses_impl(expr : TypedExpr, impl_name : String) -> Bool {
     TEArrayMakei(len, fun, _) =>
       typed_expr_uses_impl(len, impl_name) ||
       typed_expr_uses_impl(fun, impl_name)
+    TEArrayMake(len, init, _) =>
+      typed_expr_uses_impl(len, impl_name) ||
+      typed_expr_uses_impl(init, impl_name)
     TEFixedArrayFromArray(target, _) => typed_expr_uses_impl(target, impl_name)
     TEArrayFromFixedArray(target, _) => typed_expr_uses_impl(target, impl_name)
     TEUninitMake(len, _) => typed_expr_uses_impl(len, impl_name)
@@ -30788,6 +30847,10 @@ fn collect_name_refs(
       collect_name_refs(len, bound, out)
       collect_name_refs(fun, bound, out)
     }
+    SArrayMake(len, init) => {
+      collect_name_refs(len, bound, out)
+      collect_name_refs(init, bound, out)
+    }
     SFixedArrayFromArray(target) => collect_name_refs(target, bound, out)
     SArrayFromFixedArray(target) => collect_name_refs(target, bound, out)
     SIsEmpty(target) => collect_name_refs(target, bound, out)
@@ -32247,6 +32310,11 @@ fn rewrite_reexport_refs(
       SArrayMakei(
         rewrite_reexport_refs(len, bound, table),
         rewrite_reexport_refs(fun, bound, table),
+      )
+    SArrayMake(len, init) =>
+      SArrayMake(
+        rewrite_reexport_refs(len, bound, table),
+        rewrite_reexport_refs(init, bound, table),
       )
     SFixedArrayFromArray(target) =>
       SFixedArrayFromArray(rewrite_reexport_refs(target, bound, table))
@@ -33880,6 +33948,15 @@ fn rewrite_variant_refs(
         ),
         rewrite_variant_refs(
           fun, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+      )
+    SArrayMake(len, init) =>
+      SArrayMake(
+        rewrite_variant_refs(
+          len, bound, variant_aliases, qualified_variants, reexported_variant_forms,
+        ),
+        rewrite_variant_refs(
+          init, bound, variant_aliases, qualified_variants, reexported_variant_forms,
         ),
       )
     SFixedArrayFromArray(target) =>
@@ -36170,6 +36247,10 @@ fn top_let_dependencies(init : TypedExpr) -> Array[String] {
       TEArrayMakei(len, fun, _) => {
         walk(len)
         walk(fun)
+      }
+      TEArrayMake(len, init, _) => {
+        walk(len)
+        walk(init)
       }
       TEFixedArrayFromArray(target, _) => walk(target)
       TEArrayFromFixedArray(target, _) => walk(target)
@@ -38808,6 +38889,10 @@ fn collect_container_types(
           walk(len)
           walk(fun)
         }
+        TEArrayMake(len, init, _) => {
+          walk(len)
+          walk(init)
+        }
         TEFixedArrayFromArray(target, _) => walk(target)
         TEArrayFromFixedArray(target, _) => walk(target)
         TEIsEmpty(target) => walk(target)
@@ -39869,6 +39954,10 @@ fn collect_tuple_types(
         TEArrayMakei(len, fun, _) => {
           walk(len)
           walk(fun)
+        }
+        TEArrayMake(len, init, _) => {
+          walk(len)
+          walk(init)
         }
         TEFixedArrayFromArray(target, _) => walk(target)
         TEArrayFromFixedArray(target, _) => walk(target)

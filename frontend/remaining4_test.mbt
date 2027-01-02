@@ -90,6 +90,49 @@ test "unsafe_make_and_blit_with_init rejects a mismatched init type" {
 }
 
 ///|
+test "Array::make fills len copies of the initializer" {
+  let source =
+    #|fn arr_make() -> Int64 {
+    #|  let xs : Array[Int64] = Array::make(4, Int64(0))
+    #|  Int64(xs.length().to_int64()) + xs[3]
+    #|}
+  let ir = ir_of(source)
+  // Fresh payload, then the shared FixedArray::make fill loop
+  // (fa_make_* blocks), wrapped in an Array shell.
+  assert_has(ir, "call ptr @moonbit_make_int64_array_raw(")
+  assert_has(ir, "fa_make_cond")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
+test "Array::make clamps a negative length to empty" {
+  let source =
+    #|fn arr_make_neg() -> Int {
+    #|  let xs : Array[Int] = Array::make(-1, 7)
+    #|  xs.length()
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "fa_make_cond")
+  assert_has(ir, "fa_make_merge")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
+test "Array::make infers the element type from the initializer" {
+  let source =
+    #|fn arr_make_infer() -> Int {
+    #|  let xs = Array::make(3, 9)
+    #|  xs.length() + xs[1]
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "fa_make_cond")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
 test "Array::makei calls the closure per index" {
   let source =
     #|fn arr_makei() -> Int {
