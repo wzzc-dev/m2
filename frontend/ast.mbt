@@ -16098,9 +16098,9 @@ fn fold_const_decls(
 fn const_not_foldable_message(expr : @syntax.Expr) -> String {
   match expr {
     Infix(..) =>
-      "constant initializer supports only '+', '-' and '*' on integer literals and '+' on string literals in the subset"
+      "constant initializer supports only '+', '-', '*' and '/' on integer literals and '+' on string literals in the subset"
     _ =>
-      "top-level constant initializer must be a literal, a negated literal, an integer '+', '-' or '*' expression, a string '+' expression, or a reference to another constant in the subset"
+      "top-level constant initializer must be a literal, a negated literal, an integer '+', '-', '*' or '/' expression, a string '+' expression, or a reference to another constant in the subset"
   }
 }
 
@@ -16354,15 +16354,31 @@ fn fold_const_expr_typed(
                 ("+", SIntLit(a), SIntLit(b)) => Folded(SIntLit(a + b))
                 ("-", SIntLit(a), SIntLit(b)) => Folded(SIntLit(a - b))
                 ("*", SIntLit(a), SIntLit(b)) => Folded(SIntLit(a * b))
+                ("/", SIntLit(a), SIntLit(b)) if b != 0 =>
+                  Folded(SIntLit(a / b))
+                ("%", SIntLit(a), SIntLit(b)) if b != 0 =>
+                  Folded(SIntLit(a % b))
                 ("+", SInt64Lit(a), SInt64Lit(b)) => Folded(SInt64Lit(a + b))
                 ("-", SInt64Lit(a), SInt64Lit(b)) => Folded(SInt64Lit(a - b))
                 ("*", SInt64Lit(a), SInt64Lit(b)) => Folded(SInt64Lit(a * b))
+                ("/", SInt64Lit(a), SInt64Lit(b)) if b != 0 =>
+                  Folded(SInt64Lit(a / b))
+                ("%", SInt64Lit(a), SInt64Lit(b)) if b != 0 =>
+                  Folded(SInt64Lit(a % b))
                 ("+", SUIntLit(a), SUIntLit(b)) => Folded(SUIntLit(a + b))
                 ("-", SUIntLit(a), SUIntLit(b)) => Folded(SUIntLit(a - b))
                 ("*", SUIntLit(a), SUIntLit(b)) => Folded(SUIntLit(a * b))
+                ("/", SUIntLit(a), SUIntLit(b)) if b != 0 =>
+                  Folded(SUIntLit(a / b))
+                ("%", SUIntLit(a), SUIntLit(b)) if b != 0 =>
+                  Folded(SUIntLit(a % b))
                 ("+", SUInt64Lit(a), SUInt64Lit(b)) => Folded(SUInt64Lit(a + b))
                 ("-", SUInt64Lit(a), SUInt64Lit(b)) => Folded(SUInt64Lit(a - b))
                 ("*", SUInt64Lit(a), SUInt64Lit(b)) => Folded(SUInt64Lit(a * b))
+                ("/", SUInt64Lit(a), SUInt64Lit(b)) if b != 0 =>
+                  Folded(SUInt64Lit(a / b))
+                ("%", SUInt64Lit(a), SUInt64Lit(b)) if b != 0 =>
+                  Folded(SUInt64Lit(a % b))
                 // Shifts fold like the runtime operator: the
                 // amount is an `Int` (the right literal must be a
                 // plain `Int`/`Int32` form), the left value keeps

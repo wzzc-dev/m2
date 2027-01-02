@@ -27,6 +27,25 @@ test "top_const: const referencing an earlier const folds" {
 }
 
 ///|
+test "top_const: integer division and modulo fold (division by zero rejected)" {
+  // Core `immut/internal/path` derives `SEGMENT_NUM = 32 /
+  // SEGMENT_LENGTH` from another constant.
+  let source =
+    #|const SEGMENT_LENGTH : Int32 = 5
+    #|const SEGMENT_NUM : Int32 = 32 / SEGMENT_LENGTH
+    #|const REST : Int = 32 % SEGMENT_LENGTH
+    #|fn use_num() -> Int {
+    #|  SEGMENT_NUM + REST
+    #|}
+  let ir = ir_of(source)
+  assert_not_has(ir, "SEGMENT_NUM")
+  assert_not_has(ir, "REST")
+  assert_has(ir, "8")
+  expect_failure("const X : Int = 1 / 0", "constant initializer supports only")
+  expect_failure("const X : Int = 1 % 0", "constant initializer supports only")
+}
+
+///|
 test "top_const: const referencing a later const folds (forward reference)" {
   let source =
     #|const TOTAL : Int = BASE + 2
@@ -344,12 +363,15 @@ test "top_let: foldable let still folds (no global emitted)" {
 
 ///|
 test "top_let: imported pub let with a non-foldable initializer degrades under the alias" {
-  // Division is not constant-foldable, so `derived` degrades to a
+  // A call is not constant-foldable, so `derived` degrades to a
   // global initialized by `mb_init_top_lets()`; the importer reads
   // it through the qualified `@pkg.derived` reference, which
   // resolves to the mangled `pkg__derived` constant entry.
   let imported =
-    #|pub let derived : Int = 5 / 2 + 2
+    #|fn base() -> Int {
+    #|  5
+    #|}
+    #|pub let derived : Int = base() + 2
   let ir = @frontend.compile_ir_with_imports(
     (
       #|import { "pkg" @pkg }
