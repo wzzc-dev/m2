@@ -219,15 +219,25 @@ test "nested fn without a return type annotation infers from the call" {
 }
 
 ///|
-test "recursive nested fn is rejected" {
-  let bad =
+test "recursive nested fn calls itself through its closure env" {
+  // An inner named function is desugared to a `let`-bound closure;
+  // with an annotated signature the binding is seeded while the
+  // body is checked, and lowering binds the name to the closure's
+  // own environment pointer instead of a capture.
+  let source =
     #|fn f(n : Int) -> Int {
     #|  fn recurse(v : Int) -> Int {
-    #|    recurse(v - 1)
+    #|    if v <= 0 {
+    #|      0
+    #|    } else {
+    #|      recurse(v - 1) + 1
+    #|    }
     #|  }
     #|  recurse(n)
     #|}
-  expect_failure(bad, "unknown function 'recurse' in call")
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @f(i32 %n)")
+  assert_has(ir, "define i32 @f__closure_c_1(ptr %0, i32 %v)")
 }
 
 ///|

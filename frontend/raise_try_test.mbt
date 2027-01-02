@@ -234,3 +234,50 @@ test "raise inside a loop inside try is accepted" {
   let ir = ir_of(source)
   assert_has(ir, "try_catch")
 }
+
+///|
+test "inner fn declared raise? calls a raise? callback and recurses" {
+  // Mirrors `SortedMap::each` in moonbitlang/core: an inner named
+  // function declared `-> Unit raise?` (a `MaybeError` error type,
+  // folded to the `Failure` error type) that calls a `raise?`
+  // parameter and recurses on itself.
+  let source =
+    #|struct Node {
+    #|  value : Int
+    #|  left : Node?
+    #|  right : Node?
+    #|}
+    #|fn each(root : Node?, f : (Int) -> Unit raise?) -> Unit raise? {
+    #|  fn dfs(node : Node?) -> Unit raise? {
+    #|    if node is Some(node) {
+    #|      dfs(node.left)
+    #|      f(node.value)
+    #|      dfs(node.right)
+    #|    }
+    #|  }
+    #|  dfs(root)
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define void @each(ptr %root, ptr %f)")
+}
+
+///|
+test "recursive inner fn without raise lowers to a self-referencing closure" {
+  let source =
+    #|fn count_down(n : Int) -> Int {
+    #|  fn count(x : Int) -> Int {
+    #|    if x <= 0 {
+    #|      0
+    #|    } else {
+    #|      count(x - 1) + 1
+    #|    }
+    #|  }
+    #|  count(n)
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @count_down(i32 %n)")
+  assert_has(ir, "define i32 @count_down__closure_c_1(ptr %0, i32 %x)")
+  // The recursive call goes through the closure's own environment
+  // pointer (argument 0), not a direct call to the impl function.
+  assert_not_has(ir, "call i32 @count_down__closure_c_1(")
+}

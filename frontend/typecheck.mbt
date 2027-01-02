@@ -662,7 +662,7 @@ priv enum TeKind {
   )
   /// A closure literal with its captured variables already resolved
   /// (name + type + mutable flag, in first-use order).
-  TEClosure(Array[(String, Ty)], Ty, Bool, TypedExpr, Array[(String, Ty, Bool)])
+  TEClosure(Array[(String, Ty)], Ty, Bool, TypedExpr, Array[(String, Ty, Bool)], Bool)
   /// Call through a function value. The callee is evaluated first, then
   /// the arguments; the result type is the callee's return type.
   TECallExpr(TypedExpr, Array[TypedExpr])
@@ -4541,6 +4541,46 @@ fn require_not_iter(ty : ResTy, context : String) -> Unit raise FrontendError {
 }
 
 ///|
+/// The `TyFn` signature a recursive inner function (`fn dfs(...) {
+/// ... dfs(...) }`) exposes to its own body, derived from the
+/// closure's annotations alone. `None` when any parameter or the
+/// return type is unannotated (the `SClosure` arm infers those
+/// from the body, which is not known yet) or an annotation cannot
+/// be resolved: the `SLet` arm then leaves the binding unseeded
+/// and a recursive call is rejected as an unbound name, matching
+/// a forward reference.
+fn recursive_closure_sig(
+  params : Array[(String, Ty)],
+  ret_opt : Ty?,
+  raising : Bool,
+  ctx : CheckCtx,
+) -> Ty? {
+  let param_tys : Array[Ty] = []
+  for pair in params {
+    match pair.1 {
+      TyVar(name) if name == UNANNOTATED_PARAM => return None
+      ty =>
+        param_tys.push(resolve_decl_ty(ty, ctx) catch {
+          FrontendError(_) => return None
+        })
+    }
+  }
+  let ret_ty = match ret_opt {
+    Some(ty) => resolve_decl_ty(ty, ctx) catch {
+      FrontendError(_) => return None
+    }
+    None => return None
+  }
+  Some(
+    TyFn(
+      param_tys,
+      ret_ty,
+      if raising { Some(TyEnum("Failure")) } else { None },
+    ),
+  )
+}
+
+///|
 /// Whether `ty` is a heap-object type managed by the reference-counting
 /// runtime (`String` / `Array[...]` / struct / enum / function value).
 /// Closure environments are headed kind-3 objects (see
@@ -5182,7 +5222,7 @@ fn collect_break_types(
       for value in values {
         sub(value)
       }
-    TEClosure(_, _, _, _, _) => ()
+    TEClosure(_, _, _, _, _, _) => ()
     TEHandle(body, _, _) => sub(body)
     TETry(body, cases, noraise_cases) => {
       sub(body)
@@ -6968,6 +7008,15 @@ priv struct CheckCtx {
   /// callers check the global raise flag. MoonBit functions do
   /// not need a `raise` declaration to propagate errors.
   mut raising_calls : Map[String, Bool]
+  /// Name of the inner function whose closure is currently being
+  /// checked by the `SLet` arm, when its body calls itself by
+  /// name. The `SClosure` arm seeds the binding into the body's
+  /// environment before checking, so a recursive call resolves
+  /// like a call through a function value; the `SClosure` capture
+  /// pass then drops the name (the closure stores its own
+  /// environment under itself, see `lower_closure`). `None`
+  /// outside an inner-function binding.
+  mut recursive_let_name : String?
 }
 
 ///|
@@ -12929,7 +12978,21 @@ fn check_expr_mut_try(
       let free : Array[String] = []
       collect_free_vars(body, param_names, free)
       let captures : Array[(String, Ty, Bool)] = []
+      // A recursive inner function (`fn dfs(...) { ... dfs(...) }`)
+      // refers to its own binding by name: the body was checked
+      // against `body_env` with the binding pre-seeded (see the
+      // `SLet` arm), and the free-variable walk below finds the
+      // name. It is not a capture — the environment is stored
+      // under the closure itself (see `lower_closure`), so the
+      // entry is dropped here and marked via `self_ref`.
+      let self_ref = match ctx.recursive_let_name {
+        Some(name) if free.contains(name) => true
+        _ => false
+      }
       for free_name in free {
+        if free_name == ctx.recursive_let_name.unwrap_or("") {
+          continue
+        }
         match env.get(free_name) {
           Some(ty) => {
             let mutable = is_mutable_var(free_name, mut_env)
@@ -12946,7 +13009,9 @@ fn check_expr_mut_try(
         param_res.push(ty_to_res(param_ty))
       }
       mk(
-        TEClosure(resolved_params, ret_ty_, raising, body_typed, captures),
+        TEClosure(
+          resolved_params, ret_ty_, raising, body_typed, captures, self_ref,
+        ),
         ResFn(
           param_res,
           ty_to_res(ret_ty_),
@@ -20557,9 +20622,35 @@ fn check_expr_mut_try(
             _ => None
           }
       }
+      // A recursive inner function (`fn dfs(...) { ... dfs(...) }`)
+      // is desugared to `let dfs = fn(...) { ... }`: the body
+      // calls the binding by name, so the binding must be in
+      // scope while the closure is checked. Seed `env` with the
+      // closure's signature derived from its annotations (the
+      // `SClosure` arm's own resolution) and mark the name via
+      // `ctx.recursive_let_name`, which the capture pass uses to
+      // keep it out of the capture list (lowering binds the name
+      // to the closure's own environment instead). An
+      // unannotated parameter or return type cannot be seeded:
+      // the recursive call is then rejected as an unbound name,
+      // like a forward reference.
+      let mut rhs_env = env
+      let saved_recursive = ctx.recursive_let_name
+      match rhs {
+        SClosure(params, ret_opt, raising, _) =>
+          match recursive_closure_sig(params, ret_opt, raising, ctx) {
+            Some(sig) => {
+              rhs_env = env.copy()
+              rhs_env.set(name, sig)
+              ctx.recursive_let_name = Some(name)
+            }
+            None => ()
+          }
+        _ => ()
+      }
       let rhs_typed = check_expr_mut_with_expected(
         rhs,
-        env,
+        rhs_env,
         mut_env,
         loops,
         sigs,
@@ -20573,6 +20664,7 @@ fn check_expr_mut_try(
         rhs_hint,
         in_try~,
       )
+      ctx.recursive_let_name = saved_recursive
       match ann_res {
         Some(expected_ann) =>
           if !res_eq(rhs_typed.ty, expected_ann) {
@@ -21906,6 +21998,7 @@ fn check_expr_mut_try(
               false,
               handler_typed,
               captures,
+              false,
             ),
             ResFn(clause_param_res, ty_to_res(signature.ret), None),
           ),
@@ -28756,7 +28849,7 @@ fn typed_expr_uses_impl(expr : TypedExpr, impl_name : String) -> Bool {
         None => false
       })
     }
-    TEClosure(_, _, _, body, _) => typed_expr_uses_impl(body, impl_name)
+    TEClosure(_, _, _, body, _, _) => typed_expr_uses_impl(body, impl_name)
     TEHandle(body, _, clauses) => {
       if typed_expr_uses_impl(body, impl_name) {
         return true
@@ -37174,7 +37267,7 @@ fn top_let_dependencies(init : TypedExpr) -> Array[String] {
         }
       }
       TEStringCase(target, _) => walk(target)
-      TEClosure(_, _, _, body, _) => walk(body)
+      TEClosure(_, _, _, body, _, _) => walk(body)
       TECallExpr(callee, args) => {
         walk(callee)
         for arg in args {
@@ -38202,6 +38295,7 @@ fn check_program(
       raising_calls: Map([]),
       param_constraints: [],
       param_bindings: Map([]),
+      recursive_let_name: None,
     })
   }
   let impls : Map[String, SubImpl] = Map([])
@@ -38691,6 +38785,7 @@ fn check_program(
     param_bindings: Map([]),
     allow_self_placeholder: false,
     raising_calls: Map([]),
+    recursive_let_name: None,
   }
   let sigs : Map[String, FuncSig] = Map([])
   let generic : Map[String, SubFunc] = Map([])
@@ -39863,7 +39958,7 @@ fn collect_container_types(
           }
         }
         TEStringCase(target, _) => walk(target)
-        TEClosure(_, _, _, body, _) => walk(body)
+        TEClosure(_, _, _, body, _, _) => walk(body)
         TECallExpr(callee, args) => {
           walk(callee)
           for arg in args {
@@ -40930,7 +41025,7 @@ fn collect_tuple_types(
           }
         }
         TEStringCase(target, _) => walk(target)
-        TEClosure(_, _, _, body, _) => walk(body)
+        TEClosure(_, _, _, body, _, _) => walk(body)
         TECallExpr(callee, args) => {
           walk(callee)
           for arg in args {

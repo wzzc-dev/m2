@@ -121,6 +121,14 @@ priv struct Lowerer {
   /// its pointer is absent here. Saved and restored around
   /// `lower_closure`, like `drop_scopes`.
   mut receiver_params : Array[&@IR.Value]
+  /// Binding name of the recursive inner function whose `TEClosure`
+  /// is currently being lowered, when the closure calls itself by
+  /// name. `lower_closure` binds the name to the closure's own
+  /// environment argument (argument 0) instead of a capture field;
+  /// set by `TELet` lowering around a self-referencing `TEClosure`
+  /// RHS, mirroring `CheckCtx.recursive_let_name` on the check
+  /// side. `None` for every other closure.
+  mut pending_self_ref_name : String?
 }
 
 ///|
@@ -5677,9 +5685,23 @@ fn Lowerer::lower_expr(
       }
     }
     TELet(name, rhs, body) =>
-      match rhs.ty {
-        ResIter(_) => self.lower_let_iter(name, rhs, body, env, mut_env, loops)
-        _ => self.lower_let_value(name, rhs, body, env, mut_env, loops)
+      match rhs.kind {
+        TEClosure(_, _, _, _, _, true) => {
+          // A recursive inner function: `lower_closure` binds the
+          // name to the closure's own environment argument, so the
+          // name must be pending while the RHS is lowered.
+          let saved = self.pending_self_ref_name
+          self.pending_self_ref_name = Some(name)
+          let result = self.lower_let_value(name, rhs, body, env, mut_env, loops)
+          self.pending_self_ref_name = saved
+          result
+        }
+        _ =>
+          match rhs.ty {
+            ResIter(_) =>
+              self.lower_let_iter(name, rhs, body, env, mut_env, loops)
+            _ => self.lower_let_value(name, rhs, body, env, mut_env, loops)
+          }
       }
     TELetPattern(pattern, rhs, body) => {
       // Lower the scrutinee, then bind the pattern's names from it
@@ -9354,7 +9376,7 @@ fn Lowerer::lower_expr(
       }
       None
     }
-    TEClosure(params, ret_ty, raising, body, captures) => {
+    TEClosure(params, ret_ty, raising, body, captures, self_ref) => {
       let parent = self.builder.getInsertFunction()
       Some(
         self.lower_closure(
@@ -9367,6 +9389,7 @@ fn Lowerer::lower_expr(
           mut_env,
           loops,
           parent.getName().unwrap(),
+          self_ref,
         ),
       )
     }
@@ -9581,6 +9604,7 @@ fn Lowerer::lower_closure(
   mut_env : Map[String, &@IR.Value],
   loops : Array[LoopTarget],
   parent_func_name : String,
+  self_ref : Bool,
 ) -> &@IR.Value raise {
   let struct_ty = self.closure_struct_type(captures)
   let module_ = self.builder.getInsertFunction().getModule()
@@ -9706,6 +9730,24 @@ fn Lowerer::lower_closure(
   }
   let body_env : Map[String, &@IR.Value] = Map([])
   let body_mut : Map[String, &@IR.Value] = Map([])
+  // A recursive inner function (`fn dfs(...) { ... dfs(...) }`):
+  // typecheck seeded the name into the body's environment with
+  // the closure's signature and excluded it from the captures.
+  // Bind it here to the environment pointer itself (argument 0):
+  // the closure object is a single heap value, so a recursive
+  // call reads the same pointer the caller holds — no extra
+  // reference is taken and no capture field is needed. The name
+  // is recovered from the caller's `TELet` binding, which is the
+  // only `SLet` shape that sets `self_ref`.
+  if self_ref {
+    match self.pending_self_ref_name {
+      Some(name) => body_env.set(name, (closure_env : &@IR.Value))
+      None =>
+        raise FrontendError(
+          "internal lowering error: self-referencing closure has no pending name",
+        )
+    }
+  }
   let mut arg_index = 1
   for pair in params {
     let (param_name, param_ty) = pair
@@ -10953,6 +10995,7 @@ fn lower_program(
     nocancel_current: false,
     defer_stack: [],
     receiver_params: [],
+    pending_self_ref_name: None,
   }
   // Runtime declarations (no basic blocks): MoonMIR treats them as
   // external symbols. Definitions live in the runtime submodule
@@ -13779,7 +13822,7 @@ fn Lowerer::lower_handle(
   let mut clause_index = 0
   for clause in clauses {
     match clause.kind {
-      TEClosure(params, ret_ty, _, clause_body, captures) => {
+      TEClosure(params, ret_ty, _, clause_body, captures, _) => {
         let closure_ptr = self.lower_closure(
           params,
           ret_ty,
@@ -13790,6 +13833,7 @@ fn Lowerer::lower_handle(
           mut_env,
           loops,
           func.getName().unwrap(),
+          false,
         )
         let frame = self.call_runtime_ptr("moonbit_malloc", [
           (self.ctx.getConstInt64(24) : &@IR.Value),
@@ -32353,6 +32397,7 @@ fn Lowerer::lower_iter_constr_value(
           mut_env,
           loops,
           parent.getName().unwrap(),
+          false,
         ),
       )
     }
@@ -32682,6 +32727,7 @@ fn Lowerer::build_iter_cursor(
         mut_env,
         loops,
         parent.getName().unwrap(),
+        false,
       )
       IterConstrCursor(closure, elem_ty, ResFn([], ResEnum(instance), None))
     }
@@ -33963,7 +34009,7 @@ fn Lowerer::materialize_flat_map_inner(
   loops : Array[LoopTarget],
 ) -> &@IR.Value raise {
   let (params, body) = match fun.kind {
-    TEClosure(params, _, _, body, _) => (params, body)
+    TEClosure(params, _, _, body, _, _) => (params, body)
     _ =>
       raise FrontendError(
         "internal lowering error: '.flat_map()' function is not a closure literal",
