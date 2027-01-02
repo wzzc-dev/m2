@@ -5964,14 +5964,42 @@ fn extract_expr(
                     constr.name.name,
                   )
                 TypeNameWithConstrPackage(type_name~, pkg~) => {
+                  // `@pkg.Type(...)` with a same-named `Type::Type`
+                  // constructor of an imported package: route
+                  // through the imported method index before
+                  // treating the spelling as an enum variant.
+                  let type_name_str = extract_long_ident(type_name.name) catch {
+                    FrontendError(_) => ""
+                  }
+                  let bare = builtin_receiver_key(type_name_str)
+                  match ctx.imported_methods.get(
+                    pkg + "__" + bare + "::" + constr.name.name,
+                  ) {
+                    Some(internal) => return SCall(internal, arguments)
+                    None => ()
+                  }
                   let _ = pkg
                   variant_name_for_type(
                     resolve_type_name(type_name.name, ctx, type_name.loc),
                     constr.name.name,
                   )
                 }
-                Package(pkg) =>
+                Package(pkg) => {
+                  // `@pkg.Type(args...)` (e.g. `@buffer.Buffer`)
+                  // parses as a `Constr` with `Package` extra_info,
+                  // not `TypeNameWithConstrPackage`: a same-named
+                  // `Type::Type` constructor of an imported package
+                  // routes through the imported method index, like
+                  // the `Method` arm, before treating the spelling
+                  // as an enum variant.
+                  match ctx.imported_methods.get(
+                    pkg + "__" + constr.name.name + "::" + constr.name.name,
+                  ) {
+                    Some(internal) => return SCall(internal, arguments)
+                    None => ()
+                  }
                   resolve_qualified_variant(ctx, pkg, constr.name.name, loc)
+                }
                 _ => prefix_variant_name(constr.name.name, ctx)
               }
               // A `Type::method` declaration whose method name is
@@ -5998,12 +6026,13 @@ fn extract_expr(
                   // spelled `@alias.Type(args...)` (`@buffer.Buffer`)
                   // parses as a `Constr` on the type name, not a
                   // `Method`: route through the imported index like
-                  // the `Method` arm, before enum construction.
+                  // the `Method` arm, before enum construction. The
+                  // index is keyed by the bare receiver spelling
+                  // (`Buffer::Buffer`), so strip the alias prefix
+                  // from the mangled `type_name_str`
+                  // (`buffer__Buffer` -> `Buffer`) first.
                   match type_name.name {
                     @syntax.Dot(pkg~, ..) => {
-                      // `type_name_str` is mangled (`buffer__Buffer`);
-                      // the imported index is keyed by the bare
-                      // receiver spelling (`buffer__Buffer::Buffer`).
                       let bare = builtin_receiver_key(type_name_str)
                       match
                         ctx.imported_methods.get(
@@ -14323,9 +14352,7 @@ fn extract_program_with_prefix_test_mode(
                                 key,
                                 imported_name(
                                   alias_,
-                                  builtin_internal_receiver_name(recv) +
-                                  "::" +
-                                  fun_decl.name.name,
+                                  recv + "::" + fun_decl.name.name,
                                 ),
                               )
                               builtin_method_arities.set(key, param_count)

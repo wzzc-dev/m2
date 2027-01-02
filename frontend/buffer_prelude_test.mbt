@@ -43,6 +43,18 @@ let json_pkg_fixture : String =
   #|  buffer.to_bytes()
   #|}
 
+// A non-synthesized intermediate package: `moonbitlang/core/json`
+// is synthesized by the frontend (its declarations never merge),
+// so the qualified-constructor routing is exercised through this
+// package instead.
+let mid_pkg_fixture : String =
+  #|import { "moonbitlang/core/buffer" }
+  #|
+  #|pub fn make_buffer() -> Bytes {
+  #|  let buffer = @buffer.Buffer(capacity=4)
+  #|  buffer.to_bytes()
+  #|}
+
 test "bare Buffer via a transitive import resolves to the buffer package" {
   let source =
     #|import { "moonbitlang/core/json" }
@@ -69,20 +81,20 @@ test "bare Buffer via a transitive import resolves to the buffer package" {
 
 test "qualified @buffer.Buffer inside an imported package merges the declarations" {
   let source =
-    #|import { "moonbitlang/core/json" }
+    #|import { "wzzc-dev/mid" }
     #|
-    #|fn f() -> Bytes { @json.make_buffer() }
+    #|fn f() -> Bytes { @mid.make_buffer() }
   let ir = @frontend.compile_ir_with_imports(
     source,
     Map([
       ("moonbitlang/core/buffer", buffer_pkg_fixture),
-      ("moonbitlang/core/json", json_pkg_fixture),
+      ("wzzc-dev/mid", mid_pkg_fixture),
     ]),
   ).to_string() catch {
     FrontendError(message) => fail("unexpected FrontendError: " + message)
   }
   assert_has(ir, "define ptr @f()")
-  assert_has(ir, "json__make_buffer")
+  assert_has(ir, "mid__make_buffer")
   assert_has(ir, "buffer__Buffer__Buffer")
 }
 

@@ -29543,7 +29543,7 @@ fn is_synthesized_core_package(path : String) -> Bool {
 /// subset (the built-in prelude supplies the names), so importing
 /// packages do not need their sources merged. A plain unknown
 /// package still raises below — only these two paths skip.
-fn empty_prelude_surface() -> ImportedSurface {
+fn empty_prelude_surface(nested : Map[String, ImportedSurface]) -> ImportedSurface {
   {
     funcs: [],
     structs: [],
@@ -29559,7 +29559,7 @@ fn empty_prelude_surface() -> ImportedSurface {
     reexported_consts: [],
     reexported_types: [],
     reexported_variants: [],
-    nested: Map([]),
+    nested: nested,
     usings: [],
     builtin_methods: Map([]),
     builtin_method_arities: Map([]),
@@ -29579,8 +29579,16 @@ fn resolve_imported_package(
       "import cycle detected: package '\{path}' imports itself (via \{stack.join(" -> ")})",
     )
   }
-  if is_prelude_injected_core_package(path) || is_synthesized_core_package(path) {
-    return empty_prelude_surface()
+  if is_prelude_injected_core_package(path) {
+    return empty_prelude_surface(Map([]))
+  }
+  // A synthesized package whose source was not provided (e.g. a
+  // `for "test"` import compiled via `compile_test_main`) still
+  // resolves to its empty surface: its declarations stay
+  // synthesized either way, and only the nested subtree may need
+  // resolving when the source is present.
+  if is_synthesized_core_package(path) && !import_sources.contains(path) {
+    return empty_prelude_surface(Map([]))
   }
   let src = match import_sources.get(path) {
     Some(s) => s
@@ -29589,24 +29597,38 @@ fn resolve_imported_package(
         "no source provided for imported package '\{path}' (alias '\{alias_}')",
       )
   }
-  let (imported, imported_ctx) = extract_program_with_prefix(
-    src,
-    Some(alias_),
-    target,
-    import_sources,
-    Map([]),
-  )
-  if imported.effects.length() != 0 {
-    raise FrontendError(
-      "imported package '\{path}' declares effects; only `pub fn`, `pub struct`/`pub enum`, `pub trait` and `impl` declarations can be imported in the subset",
-    )
+  if is_synthesized_core_package(path) {
+    // The package's own declarations stay synthesized (never
+    // extracted or merged), but its nested imports still resolve
+    // bottom-up: a prelude-visible type of a nested package
+    // (`buffer.Buffer` through `json`) must be reachable through
+    // `merge_dependencies`' subtree scan, and its nested surfaces
+    // are the only way the on-demand linking finds them.
+    let nested : Map[String, ImportedSurface] = Map([])
+    for nested_imp in import_decls_of(src, Map([]), target) {
+      nested.set(
+        nested_imp.alias_,
+        resolve_imported_package(
+          nested_imp.path,
+          nested_imp.alias_,
+          import_sources,
+          stack + [path],
+          target,
+        ),
+      )
+    }
+    return empty_prelude_surface(nested)
   }
-  // Resolve nested imports first (bottom-up). Their surfaces are
-  // used only to (a) check that `using` bindings name real symbols
-  // and (b) compute this package's re-export surface; their
-  // declarations are never merged into the importer directly.
+  // Resolve nested imports first (bottom-up) so their
+  // `Type::method` declarations seed this package's extraction:
+  // a body calling `@buffer.Buffer(...)` needs the nested
+  // method index, or the constructor falls through to enum
+  // construction. Their surfaces are used only to (a) check
+  // that `using` bindings name real symbols and (b) compute
+  // this package's re-export surface; their declarations are
+  // never merged into the importer directly.
   let nested : Map[String, ImportedSurface] = Map([])
-  for nested_imp in imported_ctx.imports {
+  for nested_imp in import_decls_of(src, Map([]), target) {
     nested.set(
       nested_imp.alias_,
       resolve_imported_package(
@@ -29638,8 +29660,6 @@ fn resolve_imported_package(
     target,
     import_sources,
     nested_imported_methods,
-    trait_non_receiver,
-    nested_trait_arities,
   )
   if imported.effects.length() != 0 {
     raise FrontendError(
