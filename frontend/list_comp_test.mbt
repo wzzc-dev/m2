@@ -21,6 +21,32 @@ test "list comprehension without guard lowers to a push loop" {
 }
 
 ///|
+test "list comprehension with discarded _ loop variable iterates the range" {
+  // core `bigint.mbt` `powers : Array[FixedArray[UInt64]] =
+  // [ for _ in 0..<16 => make(n) ]`: the counter is not
+  // referenced, but the loop must still run 16 times. The
+  // discarded binder is hidden, so the body still sees `n`.
+  let source =
+    #|fn make(n : Int) -> Int { n * 2 }
+    #|fn powers(n : Int) -> Array[Int] {
+    #|  [ for _ in 0..<4 => make(n) ]
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "for_each_array_body")
+  assert_has(ir, "mb_array_push_int")
+}
+
+test "list comprehension with discarded _ dual binder uses the element" {
+  let source =
+    #|fn elems(xs : Array[Int]) -> Array[Int] {
+    #|  [ for _, x in xs => x + 1 ]
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "for_each_array_body")
+  assert_has(ir, "mb_array_push_int")
+}
+
+///|
 test "list comprehension with Bool guard lowers to a guarded push" {
   let source =
     #|fn evens(xs : Array[Int]) -> Array[Int] {

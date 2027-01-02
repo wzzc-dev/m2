@@ -7585,19 +7585,19 @@ fn extract_expr(
           }
           let names : Array[String] = []
           for pattern in patterns_list {
-            let binder = match pattern {
-              Var(binder) => binder
+            // A discarded `_` loop variable still iterates: bind
+            // the counter to a hidden name the body cannot spell
+            // (same treatment as `for _ in ...` above), so the
+            // comprehension runs the right number of times
+            // without exposing the value.
+            match pattern {
+              Var(binder) if binder.name != "_" => names.push(binder.name)
+              Var(_) | Any(..) => names.push(fresh_for_discard_name(ctx))
               _ =>
                 raise error_at(
                   loc, "list comprehensions only support variable loop patterns in the subset",
                 )
             }
-            if binder.name == "_" {
-              raise error_at(
-                loc, "discarded list-comprehension variable '_' is not supported in the subset",
-              )
-            }
-            names.push(binder.name)
           }
           (names, extract_expr(expr, ctx))
         }
