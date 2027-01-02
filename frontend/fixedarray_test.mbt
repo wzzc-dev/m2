@@ -124,6 +124,26 @@ test "FixedArray[String] literal uses the ref-array allocator" {
 }
 
 ///|
+///|
+test "fold on a FixedArray field receiver folds the field" {
+  // Core's `immut/vector` `Vector::fold` ends with
+  // `self.tail.fold(init=acc, f)`: a field-access receiver on a
+  // `FixedArray` field folds through the iterator adapter.
+  let source =
+    #|struct Vector[A] {
+    #|  tail : FixedArray[A]
+    #|}
+    #|pub fn[A, B] Vector::fold(self : Vector[A], init~ : B, f : (B, A) -> B raise?) -> B raise? {
+    #|  self.tail.fold(init=init, f)
+    #|}
+    #|pub fn sum(v : Vector[Int], f : (Int, Int) -> Int raise?) -> Int raise? {
+    #|  Vector::fold(v, init=0, f)
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @sum(ptr %v, ptr %f)")
+  assert_has(ir, "define i32 @Vector__fold__Int_Int(ptr %self, i32 %init, ptr %f)")
+}
+
 test "FixedArray::make fills every slot with the initial value" {
   let source =
     #|fn fa_make() -> Int {

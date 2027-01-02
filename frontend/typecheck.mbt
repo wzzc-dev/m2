@@ -15825,9 +15825,12 @@ fn check_expr_mut_try(
     SIterFold(target, init, fun) => {
       // `it.fold(init~, f)` (core `Iter::fold`): left fold with
       // `f : (R, X) -> R`, starting from `init`; result type `R`.
+      // A container receiver (e.g. a `FixedArray` field,
+      // `self.tail.fold(init=acc, f)` in core's `Vector::fold`)
+      // adapts through `TEIter`, like the eager `all`/`any` forms.
       let target_typed = check_iter_receiver(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected, "'.fold()' on an iterator", false,
+        resume_ty, ctx, expected, "'.fold()' on an iterator", true,
       )
       let elem_ty = match target_typed.ty {
         ResIter(elem) => elem

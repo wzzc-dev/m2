@@ -6728,7 +6728,12 @@ fn extract_expr(
               // spelling (e.g. a declared `Bytes::from_array`).
               match
                 ctx.builtin_methods.get(bare_receiver + "::" + method_name.name) {
-                Some(internal) => return SCall(internal, arguments)
+                Some(internal) =>
+                  if labelled.length() != 0 {
+                    return SLabelledCall(internal, arguments, labelled)
+                  } else {
+                    return SCall(internal, arguments)
+                  }
                 None => ()
               }
               // A `Type::method` declaration of an imported package,
@@ -8777,10 +8782,13 @@ fn extract_expr(
                   | SHashMapKeys(_)
                   | SHashMapValues(_)
                   | SVar(_) => SIterFold(receiver, init_expr, fun_expr)
-                  _ =>
-                    raise error_at(
-                      loc, "'.fold()' on a non-iterator receiver is not supported in the subset",
-                    )
+                  // A non-chain, non-variable receiver (e.g. a
+                  // field access like `self.tail.fold(init=acc, f)`
+                  // on a `FixedArray` field): the receiver's type
+                  // decides at typecheck, where `check_iter_receiver`
+                  // adapts `Array`/`FixedArray`/`ReadOnlyArray`
+                  // receivers to an Iter.
+                  _ => SIterFold(receiver, init_expr, fun_expr)
                 }
               }
               _ =>
