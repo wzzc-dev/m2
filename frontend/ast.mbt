@@ -9802,7 +9802,12 @@ fn extract_expr(
                   loc, "labelled/optional arguments are not supported in the subset",
                 )
             }
-          } else if method_name.name == "insert" {
+          } else if method_name.name == "insert" && args.length() == 1 {
+            // The single-argument `HashSet::insert`. A
+            // multi-argument `insert` belongs to a declared method
+            // on a user type (core's `FixedArray::insert(self,
+            // index, value)`) and falls through to the generic
+            // `SMethodCall` dispatch below.
             if args.length() != 1 {
               raise error_at(
                 loc, "'.insert()' takes exactly one argument in the subset",

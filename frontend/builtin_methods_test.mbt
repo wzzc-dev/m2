@@ -383,6 +383,28 @@ test "builtin method body calling another builtin method" {
   assert_has(ir, "call i64 @Bool__to_int64(")
 }
 
+test "two-argument .insert() on a FixedArray dispatches to declared Type::insert" {
+  // Core `immut/hashmap` `Node::add` calls
+  // `Branch(children.insert(idx, child))` where `children` is a
+  // `FixedArray[Node]`: a two-argument `insert` is the declared
+  // `FixedArray::insert`, not the single-argument `HashSet::insert`.
+  let source =
+    #|struct Node {
+    #|  value : Int
+    #|}
+    #|pub fn FixedArray::insert(
+    #|  self : FixedArray[Node], index : Int, value : Node,
+    #|) -> FixedArray[Node] {
+    #|  self
+    #|}
+    #|pub fn insert_child(children : FixedArray[Node], idx : Int, child : Node) -> FixedArray[Node] {
+    #|  children.insert(idx, child)
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define ptr @insert_child(ptr %children, i32 %idx, ptr %child)")
+  assert_has(ir, "call ptr @FixedArray__insert(ptr")
+}
+
 test "#alias spelling resolves to the aliased Type::method declaration" {
   // Core `immut/vector` declares `pub fn[A] Vector::Vector`
   // with `#alias(from_array)`: `Vector::from_array(values)`
