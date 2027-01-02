@@ -14389,6 +14389,22 @@ fn infer_array_expected_from_uses(
               Some(ty) => return Some(ty)
               None => ()
             }
+            // A declared callback method (`input.map_in_place(x => ...)`,
+            // `input.mapi((i, x) => ...)`) extracts as `SMethodCall`:
+            // seed the closure's unannotated parameters from the
+            // receiver's element type and rescan.
+            match infer_array_expected_from_uses(
+              arg, bound_name,
+              callback_env_for_receiver(
+                receiver, arg, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+                effects, resume_ty, ctx,
+              ),
+              mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+              resume_ty, ctx,
+            ) {
+              Some(ty) => return Some(ty)
+              None => ()
+            }
           }
           for (_, arg, _) in labelled {
             match infer_array_expected_from_uses(
@@ -14702,9 +14718,32 @@ fn infer_array_expected_from_uses(
       }
       None
     }
+    SAssertEq(lhs, rhs) => {
+      // `assert_eq(input.map(x => seen.push(x)), ...)` (corpus
+      // `Array::map visits elements in order`): the push hides
+      // inside an operand, so scan both sides.
+      let scan_list = [lhs, rhs]
+      for e in scan_list {
+        match infer_array_expected_from_uses(
+          e, bound_name, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+          effects, resume_ty, ctx,
+        ) {
+          Some(ty) => return Some(ty)
+          None => ()
+        }
+      }
+      None
+    }
     SFieldSet(_, _, value, _) =>
       infer_array_expected_from_uses(
         value, bound_name, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
+        effects, resume_ty, ctx,
+      )
+    SLength(inner) =>
+      // `.length()` on a callback call (`input.map(...).length()`):
+      // the push hides inside the receiver.
+      infer_array_expected_from_uses(
+        inner, bound_name, env, mut_env, loops, sigs, ret_ty, generic, records, seen,
         effects, resume_ty, ctx,
       )
     SWhile(cond, body, else_, label) => {
@@ -14754,11 +14793,17 @@ fn callback_env_for_receiver(
   ctx : CheckCtx,
 ) -> Map[String, Ty] {
   match fun {
-    SClosure(params, _, _, _) =>
-      match tentative_receiver_param_tys(
+    SClosure(params, _, _, _) => {
+      // A two-parameter callback over a single-element receiver
+      // (`mapi((i, x) => ...)`, `eachi`) takes `(Int32, elem)`.
+      let indexed : Array[ResTy]? = match tentative_receiver_param_tys(
         target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
         resume_ty, ctx,
       ) {
+        Some([elem]) if params.length() == 2 => Some([ResInt, elem])
+        other => other
+      }
+      match indexed {
         Some(param_tys) if param_tys.length() == params.length() => {
           let body_env = env.copy()
           let mut index = 0
@@ -14777,6 +14822,7 @@ fn callback_env_for_receiver(
         }
         _ => env
       }
+    }
     _ => env
   }
 }

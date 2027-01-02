@@ -429,3 +429,89 @@ test "push of a pattern-bound value inside for x in xs over an Array" {
   let _ = riscv_of(source)
   let _ = aarch64_of(source)
 }
+
+///|
+test "unannotated push inside a declared Array::map_in_place call" {
+  // `map_in_place` goes through `SMethodCall`, so the scan has to
+  // rescan callback arguments with the receiver element type seeded.
+  let source =
+    #|pub fn[T] Array::map_in_place(self : Array[T], f : (T) -> T raise?) -> Unit raise? {
+    #|  for i, v in self {
+    #|    self[i] = f(v)
+    #|  }
+    #|}
+    #|fn run() -> Unit raise? {
+    #|  let input = [4, 8, 3]
+    #|  let seen = []
+    #|  input.map_in_place(x => {
+    #|    seen.push(x)
+    #|    x + 1
+    #|  })
+    #|  let _ = input
+    #|  let _ = seen
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define void @run()")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
+test "unannotated push inside a declared Array::mapi call" {
+  // Two-parameter callbacks over a single-element receiver expand
+  // to `(Int32, T)` so the index and the element both typecheck.
+  let source =
+    #|pub fn[T, U] Array::mapi(self : Array[T], f : (Int32, T) -> U raise?) -> Array[U] raise? {
+    #|  if self.is_empty() {
+    #|    return []
+    #|  }
+    #|  let arr = Array::unsafe_make_uninit(self.length())
+    #|  for i, v in self {
+    #|    arr.unsafe_set(i, f(i, v))
+    #|  }
+    #|  arr
+    #|}
+    #|fn run() -> Unit raise? {
+    #|  let input = [4, 8, 3]
+    #|  let seen = []
+    #|  let _ = input.mapi((i, x) => {
+    #|    seen.push(x)
+    #|    i + x + 1
+    #|  })
+    #|  let _ = seen
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define void @run()")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
+test "unannotated push inside an assert_eq operand over a declared Array::map call" {
+  // The push hides inside an `assert_eq` operand, so the scan
+  // descends through `SAssertEq` into both sides.
+  let source =
+    #|pub fn[T, U] Array::map(self : Array[T], f : (T) -> U raise?) -> Array[U] raise? {
+    #|  let arr = Array::unsafe_make_uninit(self.length())
+    #|  for i, v in self {
+    #|    arr.unsafe_set(i, f(v))
+    #|  }
+    #|  arr
+    #|}
+    #|fn run() -> Unit raise? {
+    #|  let input = [4, 8, 3]
+    #|  let seen = []
+    #|  assert_eq(
+    #|    input.map(x => {
+    #|      seen.push(x)
+    #|      x + 1
+    #|    }).length(),
+    #|    3,
+    #|  )
+    #|  let _ = seen
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define void @run()")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
