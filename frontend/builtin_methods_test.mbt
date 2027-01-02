@@ -403,3 +403,31 @@ test "#alias spelling resolves to the aliased Type::method declaration" {
   assert_has(ir, "call ptr @Vector__Vector__Int(")
   assert_not_has(ir, "from_array")
 }
+
+test "multi-argument .push() on a user enum dispatches to declared Type::push" {
+  // Core `immut/priority_queue` `PriorityQueue::push` calls
+  // `self.node.push(value, path(size))`: a two-argument `push`
+  // on an enum receiver is a declared `Node::push`, not the
+  // single-argument container push.
+  let source =
+    #|priv enum Node[A] {
+    #|  Empty
+    #|  Leaf(A)
+    #|}
+    #|fn[A] Node::push(self : Node[A], value : A, path : Int) -> Node[A] {
+    #|  Leaf(value)
+    #|}
+    #|struct Queue[A] {
+    #|  node : Node[A]
+    #|  size : Int
+    #|}
+    #|pub fn[A] Queue::push(self : Queue[A], value : A) -> Queue[A] {
+    #|  { node: self.node.push(value, self.size + 1), size: self.size + 1 }
+    #|}
+    #|pub fn push_it(q : Queue[Int]) -> Queue[Int] {
+    #|  Queue::push(q, 7)
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define ptr @push_it(ptr %q)")
+  assert_has(ir, "call ptr @Node__push__Int(")
+}

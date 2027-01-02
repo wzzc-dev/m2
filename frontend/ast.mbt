@@ -8852,7 +8852,13 @@ fn extract_expr(
                   loc, "labelled/optional arguments are not supported in the subset",
                 )
             }
-          } else if method_name.name == "push" || method_name.name == "append" {
+          } else if (method_name.name == "push" || method_name.name == "append") &&
+            args.length() == 1 {
+            // The single-argument container push/append. A
+            // multi-argument `push` belongs to a declared method
+            // on a user type (core's `Node::push(self, value,
+            // path)`) and falls through to the generic
+            // `SMethodCall` dispatch below.
             if args.length() != 1 {
               raise error_at(
                 loc, "'.{method_name.name}' takes exactly one argument in the subset",
