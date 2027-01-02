@@ -11817,6 +11817,45 @@ fn infer_none_expected_from_uses(
 /// instantiation's parameter bindings) and the
 /// receiver-less `STraitStaticCall` branch (self type from the
 /// call site's `expected` hint).
+///|
+/// Unify a receiver-less dispatch argument against the impl's
+/// declared parameter type. The declared type is first resolved
+/// through the program's declaration tables; when it names a
+/// type of a synthesized package (the `json` `FromJson` /
+/// `ToJson` trait parameters, e.g. `json__Json` / `json__DecodeContext`,
+/// whose declarations are never merged) resolution fails, so
+/// fall back to the un-resolved `TyNamed` spelling and accept an
+/// argument whose resolved `TyStruct` / `TyEnum` name is the
+/// parameter name or ends with `__<parameter tail>` — the same
+/// mangled-name acceptance `unify_ty`'s `TyVar` pre-pass uses.
+fn unify_receiverless_param(
+  param_ty : Ty,
+  actual : Ty,
+  bindings : Map[String, Ty],
+  context : String,
+  ctx : CheckCtx,
+) -> Unit raise FrontendError {
+  let resolved : Ty? = Some(resolve_decl_ty(param_ty, ctx)) catch {
+    FrontendError(_) => None
+  }
+  match resolved {
+    Some(resolved_ty) => unify_ty(resolved_ty, actual, bindings, context)
+    None =>
+      match (param_ty, actual) {
+        (TyNamed(name), TyNamed(other)) if name == other => ()
+        (TyNamed(name), TyStruct(other)) | (TyNamed(name), TyEnum(other)) =>
+          if other == name || other.has_suffix("__" + name) {
+            ()
+          } else {
+            raise FrontendError(
+              "\{context}: expected \{ty_name(param_ty)}, found \{ty_name(actual)}",
+            )
+          }
+        _ => unify_ty(param_ty, actual, bindings, context)
+      }
+  }
+}
+
 fn dispatch_receiverless_impl(
   trait_name : String,
   method : String,
@@ -11867,10 +11906,36 @@ fn dispatch_receiverless_impl(
     )
   }
   let bindings : Map[String, Ty] = Map([])
-  unify_ty(
-    impl_decl.self_ty, self_ty, bindings,
-    "static call '\{trait_name}::\{method}' Self type",
-  )
+  let resolved_self_ty : Ty? = Some(
+    resolve_decl_ty(impl_decl.self_ty, ctx),
+  ) catch {
+    FrontendError(_) => None
+  }
+  match resolved_self_ty {
+    Some(resolved) =>
+      unify_ty(
+        resolved, self_ty, bindings,
+        "static call '\{trait_name}::\{method}' Self type",
+      )
+    None =>
+      // The impl's self type spells a name the program never
+      // merged (a synthesized-package type); accept a bare
+      // `TyNamed` spelling against the resolved actual by name.
+      match (impl_decl.self_ty, self_ty) {
+        (TyNamed(name), TyStruct(other)) | (TyNamed(name), TyEnum(other)) =>
+          if other != name && !other.has_suffix("__" + name) {
+            raise FrontendError(
+              "static call '\{trait_name}::\{method}' Self type: expected \{ty_name(impl_decl.self_ty)}, found \{ty_name(self_ty)}",
+            )
+          }
+        (TyNamed(name), TyNamed(other)) if name == other => ()
+        _ =>
+          unify_ty(
+            impl_decl.self_ty, self_ty, bindings,
+            "static call '\{trait_name}::\{method}' Self type",
+          )
+      }
+  }
   let typed_args : Array[TypedExpr] = []
   let mut index = 0
   for arg in arguments {
@@ -11884,11 +11949,12 @@ fn dispatch_receiverless_impl(
           "argument \{index + 1} of method '\{method}': expected \{ty_name(impl_decl.params[index].1)}, but the expression never returns (it always returns)",
         )
       _ =>
-        unify_ty(
-          resolve_decl_ty(impl_decl.params[index].1, ctx),
+        unify_receiverless_param(
+          impl_decl.params[index].1,
           res_to_ty(typed.ty),
           bindings,
           "argument \{index + 1} of method '\{method}'",
+          ctx,
         )
     }
     typed_args.push(typed)
@@ -14646,14 +14712,17 @@ fn check_expr_mut_try(
         resume_ty, ctx, expected, in_try,
       )
       let elem_ty = match array_typed.ty {
-        ResArray(elem) | ResFixedArray(elem) | ResMutArrayView(elem) => elem
+        ResArray(elem)
+        | ResFixedArray(elem)
+        | ResUninitializedArray(elem)
+        | ResMutArrayView(elem) => elem
         ResNever =>
           raise FrontendError(
             "index assignment target: expression never returns",
           )
         other =>
           raise FrontendError(
-            "index assignment target: expected an Array, FixedArray or MutArrayView type, found \{res_name(other)}",
+            "index assignment target: expected an Array, FixedArray, UninitializedArray or MutArrayView type, found \{res_name(other)}",
           )
       }
       // A writable view is written through a `let mut` binding only
@@ -27980,7 +28049,7 @@ fn fill_unannotated_impl_params(
   impl_decl : SubImpl,
   ctx : CheckCtx,
   self_ty : Ty,
-) -> Array[(String, Ty)] {
+) -> Array[(String, Ty)] raise FrontendError {
   let mut needs_fill = false
   for pair in impl_decl.params {
     let (_, param_ty) = pair
@@ -28016,8 +28085,31 @@ fn fill_unannotated_impl_params(
   for pair in impl_decl.params {
     let (name, param_ty) = pair
     match param_ty {
-      TyVar(var_name) if var_name == UNANNOTATED_PARAM =>
-        filled.push((name, subst_self_ty(trait_method.params[i].1, self_ty)))
+      TyVar(var_name) if var_name == UNANNOTATED_PARAM => {
+        // A trait parameter naming a type of a synthesized
+        // package (the `json` `FromJson` / `ToJson` trait
+        // parameters, e.g. `json__Json`, whose declarations are
+        // never merged) cannot resolve against the program's
+        // declaration tables: keep the parameter untyped
+        // (`TyAny`) so the impl body checks against a wildcard
+        // instead of failing resolution. Dispatch through
+        // `unify_receiverless_param` still validates the call
+        // site against the synthesized trait's spelling.
+        let trait_param = trait_method.params[i].1
+        let filled_ty : Ty = match trait_param {
+          TyNamed(name) if name == "Self" => self_ty
+          other => {
+            let resolved : Ty? = Some(resolve_decl_ty(other, ctx)) catch {
+              FrontendError(_) => None
+            }
+            match resolved {
+              Some(resolved_ty) => resolved_ty
+              None => TyAny
+            }
+          }
+        }
+        filled.push((name, filled_ty))
+      }
       _ => filled.push(pair)
     }
     i = i + 1
@@ -29976,6 +30068,74 @@ fn empty_prelude_surface(nested : Map[String, ImportedSurface]) -> ImportedSurfa
 }
 
 ///|
+/// The `pub` trait declarations of the synthesized `json`
+/// package, mangled under the import alias: `FromJson` and
+/// `ToJson` are the only json traits the frontend dispatches
+/// through (their impls live in importing packages, e.g. core
+/// `deque`'s `impl[A : @json.FromJson] @json.FromJson for
+/// Deque[A]`), so seeding the surface with just the traits is
+/// enough for extraction (`@json.FromJson::from_json` routes to
+/// `STraitStaticCall`) and for the typechecker's impl
+/// validation. Parameter types stay as `TyNamed` spellings of
+/// the package's own types (`Json`, `DecodeContext`): the
+/// package is never merged, so those names never resolve, but
+/// `fill_unannotated_impl_params` only copies them into impl
+/// parameters, and dispatch unifies them against the checked
+/// arguments through `resolve_decl_ty`'s `TyNamed` fallback
+/// (see `dispatch_receiverless_impl`). The `from_json` error
+/// type is `TyAny` rather than `TyNamed("JsonDecodeError")`:
+/// `check_impl_with_name` inherits the trait method's `err_ty`
+/// into the impl function, and `check_one_func` resolves it
+/// through `resolve_decl_ty`, which would reject the never-
+/// merged suberror name; `TyAny` is a wildcard there and
+/// dispatch never inspects `err_ty`. `has_self: false` marks
+/// both methods constructor-style, matching core's
+/// declarations.
+fn synthesized_json_traits(alias_ : String) -> Array[SubTrait] {
+  fn method(
+    name : String,
+    params : Array[(String, Ty)],
+    ret : Ty,
+    err_ty : Ty?,
+  ) -> SubTraitMethod {
+    {
+      name,
+      type_params: [],
+      constraints: [],
+      params,
+      param_kinds: [],
+      ret,
+      err_ty,
+      has_self: false,
+    }
+  }
+  let prefix = alias_ + "__"
+  [
+    {
+      name: prefix + "FromJson",
+      supers: [],
+      methods: [
+        method(
+          "from_json",
+          [("json", TyNamed(prefix + "Json")), ("path", TyNamed(prefix + "DecodeContext"))],
+          TyNamed("Self"),
+          Some(TyAny),
+        ),
+      ],
+      is_pub: true,
+    },
+    {
+      name: prefix + "ToJson",
+      supers: [],
+      methods: [
+        method("to_json", [("self", TyNamed("Self"))], TyNamed(prefix + "Json"), None),
+      ],
+      is_pub: true,
+    },
+  ]
+}
+
+///|
 fn resolve_imported_package(
   path : String,
   alias_ : String,
@@ -30026,7 +30186,18 @@ fn resolve_imported_package(
         ),
       )
     }
-    return empty_prelude_surface(nested)
+    let surface = empty_prelude_surface(nested)
+    // The synthesized `json` package's trait declarations still
+    // seed the surface: importing packages declare `impl`s
+    // against them and call their associated functions
+    // (`@json.FromJson::from_json`), and the trait index built
+    // from `surface.traits` is what routes those calls at
+    // extraction time. The merged `program.traits` pick them up
+    // through the same `seen_types` loop as real imports.
+    if path == "moonbitlang/core/json" {
+      return { ..surface, traits: synthesized_json_traits(alias_), }
+    }
+    return surface
   }
   // Resolve nested imports first (bottom-up) so their
   // `Type::method` declarations seed this package's extraction:

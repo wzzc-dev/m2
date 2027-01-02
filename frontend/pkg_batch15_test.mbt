@@ -151,7 +151,7 @@ test "pkg-batch15: HashMap index assignment rejects non-mut binding" {
     #|  1
     #|}
   expect_failure(
-    bad, "index assignment target: expected an Array, FixedArray or MutArrayView type",
+    bad, "index assignment target: expected an Array, FixedArray, UninitializedArray or MutArrayView type",
   )
 }
 

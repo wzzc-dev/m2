@@ -115,7 +115,7 @@ test "array view rejects writes, mutation and iteration" {
     "fn f(xs : Array[Int]) -> Int { let mut v = xs[0:1]; v.set(0, 9); v[0] }", "'.set()' receiver 'v' must be an Array in the subset, found ArrayView[Int]",
   )
   expect_failure(
-    "fn f(xs : Array[Int]) -> Int { let mut v = xs[0:1]; v[0] = 9; v[0] }", "index assignment target: expected an Array, FixedArray or MutArrayView type, found ArrayView[Int]",
+    "fn f(xs : Array[Int]) -> Int { let mut v = xs[0:1]; v[0] = 9; v[0] }", "index assignment target: expected an Array, FixedArray, UninitializedArray or MutArrayView type, found ArrayView[Int]",
   )
   expect_failure(
     // `String`/`StringView` slices are supported (clamped
@@ -962,7 +962,7 @@ test "mut array view rejects wrong sources, immutable writes and iteration" {
   )
   expect_failure(
     "fn f(xs : Array[Int]) -> Int { let mut v = xs.mut_view(start=0, end=1); xs[0:1][0] = 9; v[0] }",
-    "index assignment target: expected an Array, FixedArray or MutArrayView type, found ArrayView[Int]",
+    "index assignment target: expected an Array, FixedArray, UninitializedArray or MutArrayView type, found ArrayView[Int]",
   )
 }
 

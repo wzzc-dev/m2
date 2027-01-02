@@ -362,6 +362,81 @@ test "imported trait head dispatches through the expected type" {
 }
 
 ///|
+/// The synthesized `moonbitlang/core/json` package: its trait
+/// declarations seed the import surface (the package itself is
+/// never merged), so an importing package's generic `FromJson`
+/// impl can dispatch `@json.FromJson::from_json` through the
+/// expected element type exactly as core `deque` does with an
+/// `UninitializedArray` buffer.
+test "synthesized json trait head dispatches through an UninitializedArray buffer" {
+  let json_pkg =
+    #|import { "moonbitlang/core/buffer" }
+    #|
+    #|pub fn make_buffer() -> Bytes {
+    #|  let buffer = @buffer.Buffer(capacity=4)
+    #|  buffer.to_bytes()
+    #|}
+  let buffer_pkg =
+    #|struct Buffer {
+    #|  mut data : FixedArray[Byte]
+    #|  mut len : Int32
+    #|}
+    #|
+    #|pub fn Buffer::Buffer(capacity~ : Int32 = 0) -> Buffer {
+    #|  { data: FixedArray::make(capacity, b'\x00'), len: 0, }
+    #|}
+    #|
+    #|pub fn Buffer::to_bytes(self : Buffer) -> Bytes {
+    #|  Bytes::from_array(self.data[0:self.len])
+    #|}
+  let source =
+    #|import { "moonbitlang/core/json" }
+    #|
+    #|pub impl @json.FromJson for Int32 with fn from_json(json, path) {
+    #|  let _ = json
+    #|  let _ = path
+    #|  0
+    #|}
+    #|
+    #|struct IntBox {
+    #|  len : Int32
+    #|  buf : UninitializedArray[Int32]
+    #|}
+    #|
+    #|pub impl @json.FromJson for IntBox with fn from_json(json, path) {
+    #|  let mut buf : UninitializedArray[Int32] = UninitializedArray::make(1)
+    #|  buf[0] = @json.FromJson::from_json(json, path)
+    #|  IntBox::{ len: 1, buf: buf }
+    #|}
+    #|fn [A : @json.FromJson] decode(seed : Array[A]) -> Array[A] {
+    #|  let mut xs = seed
+    #|  // The synthesized trait's parameter types are never merged,
+    #|  // so the impl signature carries `TyAny` (ptr) parameters;
+    #|  // string literals keep the lowering shapes in agreement.
+    #|  xs.push(A::from_json("", ""))
+    #|  xs
+    #|}
+    #|fn build_int() {
+    #|  let seed : Array[IntBox] = [IntBox::{ len: 0, buf: UninitializedArray::make(0) }]
+    #|  let _ = decode(seed)
+    #|}
+  let ir =
+    @frontend.compile_ir_with_imports(
+      source,
+      Map([
+        ("moonbitlang/core/buffer", buffer_pkg),
+        ("moonbitlang/core/json", json_pkg),
+      ]),
+    ).to_string() catch {
+      FrontendError(message) => fail("unexpected FrontendError: " + message)
+    }
+  assert_has(ir, "define i32 @impl_json__FromJson_Int32_from_json(")
+  assert_has(ir, "define ptr @impl_json__FromJson_IntBox_from_json(")
+  assert_has(ir, "call ptr @impl_json__FromJson_IntBox_from_json(")
+  assert_has(ir, "call i32 @impl_json__FromJson_Int32_from_json(")
+}
+
+///|
 test "type parameter trait method without a constraint is rejected" {
   let source =
     #|trait FromJson {
