@@ -476,3 +476,42 @@ test "multi-argument .push() on a user enum dispatches to declared Type::push" {
   assert_has(ir, "define ptr @push_it(ptr %q)")
   assert_has(ir, "call ptr @Node__push__Int(")
 }
+
+///|
+/// A `Type::method` declaration qualified by an imported package
+/// (`@list.List::union_with` in core's `immut/hashmap`): the
+/// receiver is the imported enum, spelled `Self[...]` in the
+/// signature. The declaration extracts under the mangled receiver
+/// name (`list__List::union_with`), `Self[...]` materializes to
+/// the imported spelling, and dot calls on an imported-generic
+/// enum instance dispatch through `builtin_methods` (the
+/// `ResEnum` arm strips the encoded type arguments from the
+/// mangled instance name before taking the bare receiver).
+let builtin_methods_list_bare_source : String =
+  #|pub enum List[A] {
+  #|  Nil
+  #|  More(A, List[A])
+  #|}
+  #|
+
+///|
+test "qualified @list.List::union_with declaration dispatches dot calls" {
+  let ir = @frontend.compile_ir_with_imports(
+    (
+      #|import { "wzzc-dev/list" }
+      #|pub fn[A] @list.List::measure(self : Self[A]) -> Int {
+      #|  match self {
+      #|    @list.Nil => 0
+      #|    @list.More(_, tail) => 1 + tail.measure()
+      #|  }
+      #|}
+      #|fn f(xs : @list.List[Int]) -> Int { xs.measure() }
+    ),
+    Map([("wzzc-dev/list", builtin_methods_list_bare_source)]),
+  ).to_string() catch {
+    FrontendError(message) => fail("unexpected FrontendError: " + message)
+  }
+  assert_has(ir, "define i32 @list__List__measure__Int")
+  assert_has(ir, "call i32 @list__List__measure__Int")
+  assert_not_has(ir, "wzzc_dev__List")
+}

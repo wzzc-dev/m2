@@ -11645,14 +11645,15 @@ fn extract_fun(
 ) -> SubFunc raise FrontendError {
   // A `Type::method` declaration is accepted when `Type` is a
   // builtin receiver with a representation in the subset's type
-  // system (see `builtin_receiver_name`): the declaration extracts
-  // as an ordinary function named `Type::method` with `self` as
-  // its first parameter, and `receiver` records the kind so
-  // typecheck registers it for dot calls. Every other receiver
-  // (user-defined types, builtin types without a `Ty` representation
-  // such as `Hasher`, qualified receivers) keeps the rejection
-  // below; struct/enum methods are spelled through `impl` blocks,
-  // not `Type::method`, and are unaffected.
+  // system (see `builtin_receiver_name`), or a qualified
+  // `@alias.Type` naming an imported package's type (the
+  // receiver records the mangled `alias__Type`): the declaration
+  // extracts as an ordinary function named `Type::method` with
+  // `self` as its first parameter, and `receiver` records the
+  // kind so typecheck registers it for dot calls. Every other
+  // receiver (builtin types without a `Ty` representation) keeps
+  // the rejection below; struct/enum methods are spelled through
+  // `impl` blocks, not `Type::method`, and are unaffected.
   let receiver = match fun_decl.type_name {
     Some(type_name) =>
       match builtin_receiver_name(type_name) {
@@ -11996,10 +11997,56 @@ fn extract_fun(
 ///   is its `TyStruct("StringBuilder")` spelling
 ///
 /// Builtin types without a `Ty` representation (`Hasher`, ...)
-/// and any qualified or user-defined receiver return `None` and
-/// keep the `methods/impl blocks are not supported` rejection.
+/// return `None` and keep the `methods/impl blocks are not
+/// supported` rejection. A qualified receiver
+/// (`@alias.Type::method`) is accepted too: language-level
+/// builtin ids fold to the bare spelling, and any other
+/// declaration name returns the import-mangled `alias__Type`
+/// (see the `Dot` arm).
 fn builtin_receiver_name(type_name : @syntax.TypeName) -> String? {
   match type_name.name {
+    @syntax.Dot(pkg~, id~) =>
+      // A qualified receiver (`@list.List::union_with`) names a
+      // type of an imported package: the receiver is the
+      // import-mangled declaration name (`list__List`), so
+      // `Self[...]` materializes to the imported spelling and
+      // `is_receiver_type` matches it through
+      // `receiver_matches_instance`. Language-level builtin ids
+      // fold back to the bare spelling (`@int16.Int16` -> `Int16`)
+      // since only the bare name has a `Ty` representation.
+      match id {
+        "Bool"
+        | "Byte"
+        | "Char"
+        | "Int"
+        | "Int32"
+        | "Int64"
+        | "UInt"
+        | "UInt32"
+        | "UInt64"
+        | "Int16"
+        | "UInt16"
+        | "Float"
+        | "Double"
+        | "String"
+        | "StringView"
+        | "Bytes"
+        | "BytesView"
+        | "Array"
+        | "FixedArray"
+        | "ArrayView"
+        | "MutArrayView"
+        | "ReadOnlyArray"
+        | "UninitializedArray"
+        | "Unit"
+        | "Result"
+        | "Error"
+        | "SourceLoc"
+        | "V128"
+        | "StringBuilder"
+        | "Hasher" => Some(id)
+        _ => Some(imported_name(pkg, id))
+      }
     @syntax.Ident(name~) =>
       match name {
         "Bool"
@@ -14990,8 +15037,15 @@ fn extract_program_with_prefix_test_mode(
                 Some(type_name) =>
                   match builtin_receiver_name(type_name) {
                     Some(recv) => {
+                      // The index key is the bare receiver spelling
+                      // (a qualified `@list.List` declaration keys
+                      // as `List::method`, matching dot dispatch);
+                      // the internal name keeps the mangled
+                      // `list__List::method`, prefixed by this
+                      // package's alias when extracted as an import.
+                      let key_receiver = builtin_receiver_key(recv)
                       builtin_methods.set(
-                        recv + "::" + fun_decl.name.name,
+                        key_receiver + "::" + fun_decl.name.name,
                         match prefix {
                           Some(alias_) =>
                             imported_name(
@@ -15002,7 +15056,7 @@ fn extract_program_with_prefix_test_mode(
                         },
                       )
                       builtin_method_arities.set(
-                        recv + "::" + fun_decl.name.name,
+                        key_receiver + "::" + fun_decl.name.name,
                         match fun_decl.decl_params {
                           Some(parameter_list) => parameter_list.length()
                           None => 0
@@ -15013,7 +15067,7 @@ fn extract_program_with_prefix_test_mode(
                       // declaration under the alias name.
                       for alias_ in alias_names_of(fun_decl) {
                         builtin_methods.set(
-                          recv + "::" + alias_,
+                          key_receiver + "::" + alias_,
                           match prefix {
                             Some(prefix_alias) =>
                               imported_name(
@@ -15023,7 +15077,7 @@ fn extract_program_with_prefix_test_mode(
                           },
                         )
                         builtin_method_arities.set(
-                          recv + "::" + alias_,
+                          key_receiver + "::" + alias_,
                           match fun_decl.decl_params {
                             Some(parameter_list) => parameter_list.length()
                             None => 0
@@ -15068,11 +15122,16 @@ fn extract_program_with_prefix_test_mode(
                   Some(type_name) =>
                     match builtin_receiver_name(type_name) {
                       Some(recv) => {
-                        let key = recv + "::" + fun_decl.name.name
+                        // Key by the bare receiver spelling; the
+                        // internal name keeps the mangled receiver
+                        // (`list__List::method`), then takes this
+                        // import's alias prefix.
+                        let key =
+                          builtin_receiver_key(recv) + "::" + fun_decl.name.name
                         if !builtin_methods.contains(key) {
                           builtin_methods.set(
                             key,
-                            imported_name(imp.alias_, key),
+                            imported_name(imp.alias_, recv + "::" + fun_decl.name.name),
                           )
                           builtin_method_arities.set(
                             key,
@@ -15085,11 +15144,12 @@ fn extract_program_with_prefix_test_mode(
                         // `#alias(...)` spellings index the same
                         // declaration under the alias name.
                         for alias_ in alias_names_of(fun_decl) {
-                          let alias_key = recv + "::" + alias_
+                          let alias_key =
+                            builtin_receiver_key(recv) + "::" + alias_
                           if !builtin_methods.contains(alias_key) {
                             builtin_methods.set(
                               alias_key,
-                              imported_name(imp.alias_, key),
+                              imported_name(imp.alias_, recv + "::" + fun_decl.name.name),
                             )
                             builtin_method_arities.set(
                               alias_key,

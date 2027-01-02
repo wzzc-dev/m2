@@ -7120,10 +7120,26 @@ fn builtin_receiver_of(ty : ResTy, ctx : CheckCtx) -> String? {
       // impl path when `ctx.builtin_methods` has no entry), so
       // any enum with declared `Type::method`s (e.g. `Tree::get`
       // on the private `Tree` enum in core's `immut/vector`)
-      // routes through the builtin-method path.
-      match decode_instance_key(instance_name) {
-        Some((base, _)) => Some(base)
-        None => None
+      // routes through the builtin-method path. An imported
+      // package's enum arrives mangled (`list__List`, instantiated
+      // as `list__List__Int`): `decode_instance_key` cuts at the
+      // first `__`, which would yield the import alias (`list`)
+      // instead of the declaration name, so strip the encoded type
+      // arguments with `find_instance_args_start` (like the
+      // `ResStruct` arm) and take the last segment of the head.
+      match
+        find_instance_args_start(
+          instance_name,
+          ctx.generic_structs.keys().to_array() +
+          ctx.generic_enums.keys().to_array(),
+        ) {
+        Some(start) =>
+          Some(last_segment(instance_name.substring(start=0, end=start - 2)))
+        None =>
+          match decode_instance_key(instance_name) {
+            Some((base, _)) => Some(last_segment(base))
+            None => None
+          }
       }
     ResObject(name) =>
       // A reference to a trait (`&Show`) dispatches through the
@@ -38923,10 +38939,14 @@ fn check_program(
       Some(recv) => {
         // The declaration's internal name is `Recv::method`
         // (possibly alias-prefixed when imported); the method
-        // name is the part after the last `::`.
+        // name is the part after the last `::`. The key uses the
+        // bare receiver spelling: a qualified `@list.List`
+        // declaration records the mangled `list__List`, but dot
+        // dispatch derives the bare `List` from the receiver's
+        // `ResTy` (see `builtin_receiver_of`).
         let parts = func.name.split("::").to_array()
         let method_name = parts[parts.length() - 1].to_owned()
-        let key = builtin_method_key(recv, method_name)
+        let key = builtin_method_key(builtin_receiver_key(recv), method_name)
         if builtin_methods.contains(key) {
           raise FrontendError("duplicate builtin method '\{key}'")
         }
@@ -38935,7 +38955,7 @@ fn check_program(
         // under the alias, so dot calls in the alias form
         // (`x.union(...)` for `FixedArray::merge`) dispatch to it.
         for alias_ in func.method_aliases {
-          let alias_key = builtin_method_key(recv, alias_)
+          let alias_key = builtin_method_key(builtin_receiver_key(recv), alias_)
           if builtin_methods.contains(alias_key) {
             raise FrontendError("duplicate builtin method '\{alias_key}'")
           }
