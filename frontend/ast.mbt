@@ -8868,6 +8868,7 @@ fn extract_expr(
                   | SIterFilterMap(_, _)
                   | SIterFlatMap(_, _)
                   | SIterMapWhile(_, _)
+                  | SIterConstr(_, _)
                   | SContainerIter(_)
                   | SHashMapKeys(_)
                   | SHashMapValues(_)

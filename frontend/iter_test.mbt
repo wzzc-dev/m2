@@ -1056,3 +1056,21 @@ test "iter2 concat next lowers through the concat cursor" {
   assert_has(ir, "iter_concat_check")
   assert_has(ir, "iter_next_cond")
 }
+
+///|
+test "flat_map on an Iter constructor receiver" {
+  // Core `quickcheck/shrink` `shrink_list_elements` chains
+  // `.flat_map` directly on `Iter(fn() { ... })`: the
+  // `SIterConstr` receiver shape was missing from the
+  // take_while/filter_map/flat_map whitelist.
+  let source =
+    #|fn f() -> Int {
+    #|  let it = Iter(fn() { let x : Int? = None; x }).flat_map((x : Int) => [x].iter())
+    #|  match it.next() {
+    #|    Some(v) => v
+    #|    None => 0
+    #|  }
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "iter_flat_map")
+}
