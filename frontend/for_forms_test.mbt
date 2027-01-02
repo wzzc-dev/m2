@@ -423,3 +423,33 @@ test "an Iter parameter is accepted: the next-closure crosses the boundary" {
   let ir = ir_of(source)
   assert_has(ir, "define i32 @f")
 }
+
+///|
+test "for (k, v) in an array of pairs destructures the element tuple" {
+  let source =
+    #|fn sum_pairs(pairs : Array[(Int, Int)]) -> Int {
+    #|  let mut total = 0
+    #|  for (k, v) in pairs {
+    #|    total = total + k * 10 + v
+    #|  }
+    #|  total
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @sum_pairs")
+  assert_has(ir, "for_each_array_body")
+}
+
+///|
+test "for (k, v) in an Iter with init and continue accumulates" {
+  let source =
+    #|fn sum_pairs_iter(it : Iter[(Int, Int)]) -> Int {
+    #|  for (k, v) in it; total = 0; total = total + k * 10 + v {
+    #|    ()
+    #|  } nobreak {
+    #|    total
+    #|  }
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @sum_pairs_iter")
+  assert_has(ir, "for_each_array_body")
+}

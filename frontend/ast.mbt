@@ -1907,6 +1907,22 @@ fn fresh_for_discard_name(ctx : ExtractCtx) -> String {
 }
 
 ///|
+/// A hidden binder for a tuple-pattern `for (p0, p1, ...) in
+/// iterable` loop: the element is bound to this name and the
+/// body is wrapped in a `let (p0, p1, ...) = hidden` destructure,
+/// so the loop itself keeps the single-binder shape and the
+/// existing tuple-binding machinery checks and lowers it.
+fn fresh_for_tuple_name(ctx : ExtractCtx) -> String {
+  let mut candidate = "__for_tuple"
+  let mut suffix = 1
+  while ctx.bound_names.contains(candidate) {
+    suffix = suffix + 1
+    candidate = "__for_tuple_\{suffix}"
+  }
+  candidate
+}
+
+///|
 fn format_parse_report(report : @basic.Report) -> String {
   let loc = report.loc
   let start = loc.start
@@ -10632,19 +10648,60 @@ fn extract_expr(
           "for x in ... supports one or two loop variables in the subset, got \{patterns_list.length()}",
         )
       }
+      // A single tuple pattern (`for (k, v) in iter`) desugars to
+      // a hidden single binder plus a `let (k, v) = hidden`
+      // destructure around the body, so the loop keeps the
+      // single-binder shape and the tuple-binding machinery does
+      // the rest. Only plain variable/wildcard sub-patterns are
+      // accepted; anything nested keeps the rejection below.
+      let mut tuple_destructure : SubPattern? = None
+      let tuple_binder_names : Array[String] = []
       let pattern_names : Array[String] = []
-      for pattern in patterns_list {
-        // A discarded `_` loop variable still iterates: bind the
-        // counter to a hidden name the body cannot spell, so the
-        // loop runs the right number of times without exposing
-        // the value.
-        match pattern {
-          Var(binder) if binder.name != "_" => pattern_names.push(binder.name)
-          Var(_) | Any(..) => pattern_names.push(fresh_for_discard_name(ctx))
-          _ =>
-            raise error_at(
-              loc, "for x in ... only supports variable patterns in the subset",
-            )
+      if patterns_list.length() == 1 {
+        match patterns_list[0] {
+          Tuple(pats~, ..) => {
+            let sub_patterns : Array[SubPattern] = []
+            let mut ok = pats.to_array().length() >= 2
+            for sub_pat in pats.to_array() {
+              match sub_pat {
+                Var(binder) if binder.name != "_" => {
+                  sub_patterns.push(SPBind(binder.name))
+                  tuple_binder_names.push(binder.name)
+                }
+                Var(_) | Any(..) => {
+                  sub_patterns.push(SPWild)
+                  tuple_binder_names.push(fresh_for_discard_name(ctx))
+                }
+                _ => ok = false
+              }
+            }
+            if ok {
+              tuple_destructure = Some(SPTuple(sub_patterns))
+              pattern_names.push(fresh_for_tuple_name(ctx))
+            } else {
+              raise error_at(
+                loc,
+                "for x in ... tuple patterns only support variable sub-patterns in the subset",
+              )
+            }
+          }
+          _ => ()
+        }
+      }
+      if tuple_destructure is None {
+        for pattern in patterns_list {
+          // A discarded `_` loop variable still iterates: bind the
+          // counter to a hidden name the body cannot spell, so the
+          // loop runs the right number of times without exposing
+          // the value.
+          match pattern {
+            Var(binder) if binder.name != "_" => pattern_names.push(binder.name)
+            Var(_) | Any(..) => pattern_names.push(fresh_for_discard_name(ctx))
+            _ =>
+              raise error_at(
+                loc, "for x in ... only supports variable patterns in the subset",
+              )
+          }
         }
       }
       match expr {
@@ -10654,6 +10711,11 @@ fn extract_expr(
           }
           match op_name {
             "..<" | "..=" | "..<=" | ">=.." | ">.." => {
+              if tuple_destructure is Some(_) {
+                raise error_at(
+                  loc, "range for loops do not support tuple patterns in the subset",
+                )
+              }
               // Range iteration needs only integer bounds; the range
               // expression itself is consumed here (no SubExpr for it).
               // Inclusive operators include the `hi` endpoint; reverse
@@ -10801,6 +10863,12 @@ fn extract_expr(
           for name in pattern_names {
             ctx.bound_names.push(name)
           }
+          // Tuple-pattern binders are in scope for the continue
+          // expressions and the body (the destructure is wrapped
+          // around the body only, so the bound check stays local).
+          for name in tuple_binder_names {
+            ctx.bound_names.push(name)
+          }
           let continue_pairs : Array[(String, SubExpr)] = []
           for (binder, continue_expr) in continue_block.to_array() {
             let mut found = false
@@ -10815,9 +10883,22 @@ fn extract_expr(
                 "for x in ... continue '\{binder.name}' does not match any init binding",
               )
             }
-            continue_pairs.push((binder.name, extract_expr(continue_expr, ctx)))
+            let mut extracted_continue = extract_expr(continue_expr, ctx)
+            match tuple_destructure {
+              Some(pattern) =>
+                extracted_continue = SLetPattern(
+                  pattern, SVar(pattern_names[0]), extracted_continue,
+                )
+              None => ()
+            }
+            continue_pairs.push((binder.name, extracted_continue))
           }
-          let body_expr = extract_expr(body, ctx)
+          let mut body_expr = extract_expr(body, ctx)
+          match tuple_destructure {
+            Some(pattern) =>
+              body_expr = SLetPattern(pattern, SVar(pattern_names[0]), body_expr)
+            None => ()
+          }
           let else_expr = match else_block {
             Some(e) => Some(extract_expr(e, ctx))
             None => None

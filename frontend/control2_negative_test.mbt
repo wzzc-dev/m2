@@ -67,7 +67,7 @@ test "errors: for x in ... shape restrictions" {
     #|  0
     #|}
   expect_failure(
-    tuple_pattern, "for x in ... only supports variable patterns in the subset",
+    tuple_pattern, "range for loops do not support tuple patterns in the subset",
   )
   // A range `for` with an init block is now supported (desugared
   // to `SFor`); a non-init `continue` block is still rejected.
