@@ -13674,6 +13674,36 @@ fn is_extern_type_decl(decl : @syntax.TypeDecl) -> Bool {
 }
 
 ///|
+/// Whether `name` (a bare `type` placeholder's `tycon`) is also
+/// declared as a `Record`/`Variant` struct or enum in this source,
+/// so the abstract placeholder can be accepted and ignored: uses
+/// resolve through the struct/enum table, and the placeholder
+/// carries no layout. A lone abstract declaration returns false
+/// and keeps the extract rejection.
+fn declared_as_struct_or_enum(
+  name : String,
+  impls : Array[@syntax.Impl],
+  ctx : ExtractCtx,
+) -> Bool raise FrontendError {
+  for impl_ in impls {
+    match impl_ {
+      TopTypeDef(decl) =>
+        if cfg_accepted(decl.attrs, ctx.target) &&
+          decl.tycon == name &&
+          decl_type_prefix(ctx) + decl.tycon ==
+          decl_type_prefix(ctx) + name {
+          match decl.components {
+            Record(..) | Variant(_) | Error(_) | TupleStruct(_) => return true
+            _ => ()
+          }
+        }
+      _ => ()
+    }
+  }
+  false
+}
+
+///|
 /// Whether a `TupleStruct` declaration is a `#valtype` by-value
 /// tuple struct (core `double_ryu_nonjs.mbt`'s `priv struct
 /// Umul128(UInt64, UInt64)` / `Pow5Pair` / `MulShiftAll64Result`):
@@ -14894,6 +14924,25 @@ fn extract_program_with_prefix_test_mode(
               check_attrs_accepted(decl.attrs, "type '\{decl.tycon}'", decl.loc)
             }
             @syntax.Abstract if is_builtin_abstract_type(decl.tycon) => {
+              if decl.is_declare {
+                raise error_at(
+                  decl.loc,
+                  "declared type '\{decl.tycon}' has no body in the subset",
+                )
+              }
+              check_attrs_accepted(decl.attrs, "type '\{decl.tycon}'", decl.loc)
+            }
+            // A bare abstract placeholder whose name is also
+            // declared as a real struct elsewhere in the merged
+            // source (`type BigInt` in `bigint_js.mbt` next to the
+            // `struct BigInt` of `bigint_default.mbt` /
+            // `bigint_wide.mbt`): the declaration itself carries
+            // no layout, and uses resolve through the struct
+            // table. The `Record`/`Variant` shape check (not mere
+            // name presence) keeps a lone `type Foo` rejected.
+            @syntax.Abstract if declared_as_struct_or_enum(
+              decl.tycon, impls, ctx,
+            ) => {
               if decl.is_declare {
                 raise error_at(
                   decl.loc,

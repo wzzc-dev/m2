@@ -176,6 +176,28 @@ test "reordered Option and Result enum declarations are still rejected" {
 }
 
 ///|
+test "bare abstract placeholder beside a struct of the same name is ignored" {
+  // `bigint_js.mbt`'s `type BigInt` next to the real `struct
+  // BigInt` of the other merged files: the placeholder carries no
+  // layout and uses resolve through the struct table.
+  let source =
+    #|type BigInt
+    #|struct BigInt {
+    #|  value : Int32
+    #|}
+    #|fn make(v : Int32) -> BigInt {
+    #|  BigInt::{ value: v, }
+    #|}
+    #|fn get(b : BigInt) -> Int32 {
+    #|  b.value
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @get(ptr %b)")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
 test "unknown bare type declarations are still rejected" {
   // A bare abstract type with no builtin arm has nothing to
   // resolve against and keeps the extract rejection. (`FuncRef`
