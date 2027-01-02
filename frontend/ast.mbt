@@ -244,6 +244,15 @@ priv enum SubPattern {
   /// `BytesView` scrutinee: loads the 16 bytes at the running
   /// cursor as a `V128` and binds the argument against it.
   SPV128Load(Bool, SubPattern)
+  /// `u8le(p)` / `u16le(p)` / `u32le(p)` / `u64le(p)` /
+  /// `u8be(p)` / `u16be(p)` / `u32be(p)` / `u64be(p)` /
+  /// `i16le(p)` / `i32le(p)` / `i64le(p)` / `i16be(p)` /
+  /// `i32be(p)` / `i64be(p)` / `f32le(p)` / `f32be(p)` /
+  /// `f64le(p)` / `f64be(p)` view-constructor pattern on a
+  /// `BytesView` scrutinee: loads `width` bytes at the running
+  /// cursor as the named scalar (zero/sign-extended integers,
+  /// bitcast floats) and binds the argument against it.
+  SPNumLoad(String, SubPattern)
   /// `(p0, p1, ...)` tuple pattern (arity >= 2; the parser gives a
   /// single-element `(p,)` as a plain `Var`/`Constant` pattern).
   SPTuple(Array[SubPattern])
@@ -4615,6 +4624,9 @@ fn extract_pattern(
       if (constr.name.name == "v128le" || constr.name.name == "v128be") &&
         arg_pats.length() == 1 {
         SPV128Load(constr.name.name == "v128le", arg_pats[0])
+      } else if numeric_view_pattern(constr.name.name) &&
+        arg_pats.length() == 1 {
+        SPNumLoad(constr.name.name, arg_pats[0])
       } else if ctx.valtype_tuples.contains(name) {
         let arity = ctx.valtype_tuples.get(name).unwrap().length()
         if arg_pats.length() != arity {
@@ -4724,12 +4736,73 @@ fn extract_pattern(
       if (binder.name == "v128le" || binder.name == "v128be") &&
         arg_pats.length() == 1 {
         SPV128Load(binder.name == "v128le", arg_pats[0])
+      } else if numeric_view_pattern(binder.name) &&
+        arg_pats.length() == 1 {
+        SPNumLoad(binder.name, arg_pats[0])
       } else {
         raise error_at(
           loc, "constructor patterns are not supported in the subset",
         )
       }
     }
+  }
+}
+
+///|
+/// Whether `name` spells a numeric view-constructor pattern
+/// (`u8le` / `u16be` / `u32le` / `u64be` / `i16le` / `i32be` /
+/// `i64le` / `f32le` / `f64be`): loads a fixed-width scalar from
+/// a `BytesView` scrutinee at the running cursor.
+fn numeric_view_pattern(name : String) -> Bool {
+  match name {
+    "u8le"
+    | "u8be"
+    | "u16le"
+    | "u16be"
+    | "u32le"
+    | "u32be"
+    | "u64le"
+    | "u64be"
+    | "i16le"
+    | "i16be"
+    | "i32le"
+    | "i32be"
+    | "i64le"
+    | "i64be"
+    | "f32le"
+    | "f32be"
+    | "f64le"
+    | "f64be" => true
+    _ => false
+  }
+}
+
+///|
+/// The scalar type a numeric view-constructor pattern loads,
+/// or `None` for an unrecognised spelling.
+fn numeric_view_pattern_type(name : String) -> Ty? {
+  match name {
+    "u8le" | "u8be" => Some(TyByte)
+    "u16le" | "u16be" => Some(TyUInt16)
+    "u32le" | "u32be" => Some(TyUInt)
+    "u64le" | "u64be" => Some(TyUInt64)
+    "i16le" | "i16be" => Some(TyInt16)
+    "i32le" | "i32be" => Some(TyInt)
+    "i64le" | "i64be" => Some(TyInt64)
+    "f32le" | "f32be" => Some(TyFloat)
+    "f64le" | "f64be" => Some(TyDouble)
+    _ => None
+  }
+}
+
+///|
+/// The number of bytes a numeric view-constructor pattern loads.
+fn numeric_view_pattern_width(name : String) -> Int32 {
+  match name {
+    "u8le" | "u8be" => 1
+    "u16le" | "u16be" | "i16le" | "i16be" => 2
+    "u32le" | "u32be" | "i32le" | "i32be" | "f32le" | "f32be" => 4
+    _ => 8
   }
 }
 

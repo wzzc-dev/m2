@@ -56,6 +56,89 @@ test "String::from_array rejects a non-Char container" {
 }
 
 ///|
+test "BytesView numeric view pattern binds a big-endian u32" {
+  // `bigint.mbt`'s `guard! input[...] is [u32be(word), ..]` shape.
+  let source =
+    #|fn read_u32be(v : BytesView) -> UInt {
+    #|  match v {
+    #|    [u32be(word), ..] => word
+    #|    _ => 0
+    #|  }
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @read_u32be(ptr %v)")
+  assert_has(ir, "shl")
+  assert_has(ir, "or")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
+test "BytesView numeric view pattern tests a u16be range" {
+  // `encoding/utf16.mbt`'s `u16be(0xD800..<=0xDBFF as higher)` shape.
+  let source =
+    #|fn is_high_surrogate(v : BytesView) -> Bool {
+    #|  match v {
+    #|    [u16be(0xD800..<=0xDBFF as higher), ..] => true
+    #|    _ => false
+    #|  }
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i1 @is_high_surrogate(ptr %v)")
+  assert_has(ir, "icmp")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
+test "BytesView numeric view pattern binds a little-endian u64" {
+  // `random_source.mbt`'s `[u32le(x), ..]` shape, widened to u64.
+  let source =
+    #|fn read_u64le(v : BytesView) -> UInt64 {
+    #|  match v {
+    #|    [u64le(word), ..] => word
+    #|    _ => 0
+    #|  }
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i64 @read_u64le(ptr %v)")
+  assert_has(ir, "zext")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
+test "BytesView numeric view pattern in a guard! on a slice" {
+  // The exact census first-error shape from `bigint.mbt`: a `guard!`
+  // `is [u32be(word), ..]` against a `BytesView` slice.
+  let source =
+    #|fn read_limbs(input : BytesView, len : Int) -> UInt {
+    #|  for i in 0..<2 {
+    #|    guard! input[len - 4 - i * 4:] is [u32be(word), ..]
+    #|    return word
+    #|  }
+    #|  0
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @read_limbs(ptr %input, i32 %len)")
+  assert_has(ir, "shl")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
+test "BytesView numeric view pattern rejects a non-Byte scrutinee" {
+  let source =
+    #|fn bad(n : Int) -> UInt {
+    #|  match n {
+    #|    u32be(word) => word
+    #|    _ => 0
+    #|  }
+    #|}
+  expect_failure(source, "numeric view pattern 'u32be' cannot match a Int")
+}
+
+///|
 test "bytesview data() is the bytes() alias" {
   let source =
     #|fn backing(v : BytesView) -> Bytes {

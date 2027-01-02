@@ -8522,6 +8522,21 @@ fn check_pattern(
             "v128 view pattern cannot match a \{ty_name(expected)} scrutinee",
           )
       }
+    SPNumLoad(name, inner) =>
+      match expected {
+        TyByte =>
+          match numeric_view_pattern_type(name) {
+            Some(ty) => check_pattern(inner, ty, ctx)
+            None =>
+              raise FrontendError(
+                "unknown numeric view pattern '\{name}' in the subset",
+              )
+          }
+        _ =>
+          raise FrontendError(
+            "numeric view pattern '\{name}' cannot match a \{ty_name(expected)} scrutinee",
+          )
+      }
     SPConstr(variant, arg_pats) =>
       match expected {
         TyString if arg_pats.length() == 1 =>
@@ -8724,6 +8739,21 @@ fn bind_pattern(
             "internal typecheck error: v128 view pattern against non-Byte type",
           )
       }
+    SPNumLoad(name, inner) =>
+      match expected {
+        TyByte =>
+          match numeric_view_pattern_type(name) {
+            Some(ty) => bind_pattern(inner, ty, env, ctx)
+            None =>
+              raise FrontendError(
+                "internal typecheck error: unknown numeric view pattern '\{name}'",
+              )
+          }
+        _ =>
+          raise FrontendError(
+            "internal typecheck error: numeric view pattern against non-Byte type",
+          )
+      }
     SPConstr(variant, arg_pats) =>
       match expected {
         TyString if arg_pats.length() == 1 &&
@@ -8886,6 +8916,7 @@ fn pattern_binds_name(pat : SubPattern) -> Bool {
   match pat {
     SPBind(_) | SPAlias(_, _) => true
     SPV128Load(_, inner) => pattern_binds_name(inner)
+    SPNumLoad(_, inner) => pattern_binds_name(inner)
     SPConstr(_, arg_pats) => {
       for arg_pat in arg_pats {
         if pattern_binds_name(arg_pat) {
@@ -25387,6 +25418,7 @@ fn collect_pattern_bindings(pat : SubPattern, bound : Array[String]) -> Unit {
         collect_pattern_bindings(arg_pat, bound)
       }
     SPV128Load(_, inner) => collect_pattern_bindings(inner, bound)
+    SPNumLoad(_, inner) => collect_pattern_bindings(inner, bound)
     SPTuple(subpats) =>
       for subpat in subpats {
         collect_pattern_bindings(subpat, bound)

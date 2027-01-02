@@ -3076,6 +3076,13 @@ fn Lowerer::test_pattern(
           )
       }
     SPV128Load(_, inner) => self.test_pattern(inner, ResV128, value, fail_bb)
+    SPNumLoad(name, inner) =>
+      // Only reachable via the `ResBytesView` array-pattern arms,
+      // which load the scalar themselves; a bare numeric view
+      // pattern against a plain value is an internal error.
+      raise FrontendError(
+        "internal lowering error: numeric view pattern '\{name}' outside a BytesView array pattern",
+      )
     SPArray(prefix, suffix, _) =>
       match ty {
         ResArray(elem) => {
@@ -3360,6 +3367,32 @@ fn Lowerer::test_pattern(
                 self.test_pattern(inner, ResV128, v128_value, fail_bb)
                 offset = offset + 16
               }
+              SPNumLoad(name, inner) => {
+                let num_value = self.load_bytes_view_numeric(
+                  base, start, offset, name,
+                )
+                self.test_pattern(
+                  inner,
+                  match numeric_view_pattern_type(name) {
+                    Some(TyByte) => ResByte
+                    Some(TyUInt16) => ResUInt16
+                    Some(TyInt16) => ResInt16
+                    Some(TyUInt) => ResUInt
+                    Some(TyInt) => ResInt
+                    Some(TyUInt64) => ResUInt64
+                    Some(TyInt64) => ResInt64
+                    Some(TyFloat) => ResFloat
+                    Some(TyDouble) => ResDouble
+                    _ =>
+                      raise FrontendError(
+                        "internal lowering error: unknown numeric view pattern '\{name}'",
+                      )
+                  },
+                  num_value,
+                  fail_bb,
+                )
+                offset = offset + numeric_view_pattern_width(name)
+              }
               _ => {
                 let element_value = self.builder.createLoad(
                   (self.ctx.getInt8Ty() : &@IR.Type),
@@ -3394,6 +3427,35 @@ fn Lowerer::test_pattern(
                 )
                 self.test_pattern(inner, ResV128, v128_value, fail_bb)
                 back = back + 16
+              }
+              SPNumLoad(name, inner) => {
+                let num_value = self.load_bytes_view_numeric(
+                  base,
+                  end,
+                  -(back + numeric_view_pattern_width(name)),
+                  name,
+                )
+                self.test_pattern(
+                  inner,
+                  match numeric_view_pattern_type(name) {
+                    Some(TyByte) => ResByte
+                    Some(TyUInt16) => ResUInt16
+                    Some(TyInt16) => ResInt16
+                    Some(TyUInt) => ResUInt
+                    Some(TyInt) => ResInt
+                    Some(TyUInt64) => ResUInt64
+                    Some(TyInt64) => ResInt64
+                    Some(TyFloat) => ResFloat
+                    Some(TyDouble) => ResDouble
+                    _ =>
+                      raise FrontendError(
+                        "internal lowering error: unknown numeric view pattern '\{name}'",
+                      )
+                  },
+                  num_value,
+                  fail_bb,
+                )
+                back = back + numeric_view_pattern_width(name)
               }
               _ => {
                 let element_value = self.builder.createLoad(
@@ -3495,11 +3557,13 @@ fn Lowerer::test_bytes_pattern(
 
 ///|
 /// Bytes consumed by one prefix/suffix element of a `BytesView`
-/// array pattern: a `v128le`/`v128be` load takes 16, every other
-/// element one byte.
+/// array pattern: a `v128le`/`v128be` load takes 16, a numeric
+/// view-constructor load takes its width, every other element one
+/// byte.
 fn bytes_view_footprint(pat : SubPattern) -> Int32 {
   match pat {
     SPV128Load(_, _) => 16
+    SPNumLoad(name, _) => numeric_view_pattern_width(name)
     _ => 1
   }
 }
@@ -3511,6 +3575,81 @@ fn Lowerer::zero_extend_i8(
   byte : &@IR.Value,
 ) -> &@IR.Value raise {
   self.builder.createZExt(byte, (self.i32_ty : &@IR.IntegerType))
+}
+
+///|
+/// Load `width` bytes at `base + anchor + offset` (offset may be
+/// negative for a suffix load anchored at `end`) as the scalar
+/// named by a numeric view-constructor pattern, little- or
+/// big-endian. Integer loads are zero/sign-extended into their
+/// `ResTy` container; `f32`/`f64` loads bitcast the assembled
+/// integer into the float type.
+fn Lowerer::load_bytes_view_numeric(
+  self : Lowerer,
+  base : &@IR.Value,
+  anchor : &@IR.Value,
+  offset : Int32,
+  name : String,
+) -> &@IR.Value raise {
+  let width = numeric_view_pattern_width(name)
+  let little_endian = name.ends_with("le")
+  let mut assembled = (self.ctx.getConstInt32(0) : &@IR.Value)
+  let mut bi = 0
+  while bi < width {
+    let byte_index = if little_endian { bi } else { width - 1 - bi }
+    let byte = self.builder.createLoad(
+      (self.ctx.getInt8Ty() : &@IR.Type),
+      self.element_ptr(
+        base,
+        (self.ctx.getInt8Ty() : &@IR.Type),
+        self.builder.createAdd(
+          anchor,
+          (self.ctx.getConstInt32(offset + byte_index) : &@IR.Value),
+        ),
+      ),
+    )
+    assembled = self.builder.createOr(
+      assembled,
+      self.builder.createShl(
+        self.zero_extend_i8(byte),
+        (self.ctx.getConstInt32(bi * 8) : &@IR.Value),
+      ),
+    )
+    bi = bi + 1
+  }
+  match numeric_view_pattern_type(name) {
+    Some(TyByte) => assembled
+    // `UInt16`/`Int16` are stored as `i32` in this frontend, so
+    // the assembled low 16 bits already sit in the container.
+    Some(TyUInt16) => assembled
+    Some(TyInt16) => {
+      let masked = self.builder.createAnd(
+        assembled,
+        (self.ctx.getConstInt32(0xFFFF) : &@IR.Value),
+      )
+      let flipped = self.builder.createXor(
+        masked,
+        (self.ctx.getConstInt32(0x8000) : &@IR.Value),
+      )
+      self.builder.createSub(
+        flipped,
+        (self.ctx.getConstInt32(0x8000) : &@IR.Value),
+      )
+    }
+    Some(TyUInt) | Some(TyInt) => assembled
+    Some(TyUInt64) | Some(TyInt64) =>
+      self.builder.createZExt(assembled, (self.i64_ty : &@IR.IntegerType))
+    Some(TyFloat) => self.builder.createBitCast(assembled, self.f32_ty)
+    Some(TyDouble) =>
+      self.builder.createBitCast(
+        self.builder.createZExt(assembled, (self.i64_ty : &@IR.IntegerType)),
+        self.f64_ty,
+      )
+    _ =>
+      raise FrontendError(
+        "internal lowering error: unknown numeric view pattern '\{name}'",
+      )
+  }
 }
 
 ///|
@@ -3747,6 +3886,13 @@ fn Lowerer::bind_pattern(
       }
     SPV128Load(_, inner) =>
       self.bind_pattern(inner, ResV128, value, env, scope, loops)
+    SPNumLoad(name, _) =>
+      // Only reachable via the `ResBytesView` array-pattern arms,
+      // which load the scalar themselves; a bare numeric view
+      // pattern against a plain value is an internal error.
+      raise FrontendError(
+        "internal lowering error: numeric view pattern '\{name}' outside a BytesView array pattern",
+      )
     SPArray(prefix, suffix, rest_name) =>
       match ty {
         ResArray(elem) => {
@@ -3936,6 +4082,34 @@ fn Lowerer::bind_pattern(
                 self.bind_pattern(inner, ResV128, v128_value, env, scope, loops)
                 offset = offset + 16
               }
+              SPNumLoad(name, inner) => {
+                let num_value = self.load_bytes_view_numeric(
+                  base, start, offset, name,
+                )
+                self.bind_pattern(
+                  inner,
+                  match numeric_view_pattern_type(name) {
+                    Some(TyByte) => ResByte
+                    Some(TyUInt16) => ResUInt16
+                    Some(TyInt16) => ResInt16
+                    Some(TyUInt) => ResUInt
+                    Some(TyInt) => ResInt
+                    Some(TyUInt64) => ResUInt64
+                    Some(TyInt64) => ResInt64
+                    Some(TyFloat) => ResFloat
+                    Some(TyDouble) => ResDouble
+                    _ =>
+                      raise FrontendError(
+                        "internal lowering error: unknown numeric view pattern '\{name}'",
+                      )
+                  },
+                  num_value,
+                  env,
+                  scope,
+                  loops,
+                )
+                offset = offset + numeric_view_pattern_width(name)
+              }
               _ => {
                 let element_value = self.builder.createLoad(
                   (self.ctx.getInt8Ty() : &@IR.Type),
@@ -3972,6 +4146,37 @@ fn Lowerer::bind_pattern(
                 )
                 self.bind_pattern(inner, ResV128, v128_value, env, scope, loops)
                 back = back + 16
+              }
+              SPNumLoad(name, inner) => {
+                let num_value = self.load_bytes_view_numeric(
+                  base,
+                  end,
+                  -(back + numeric_view_pattern_width(name)),
+                  name,
+                )
+                self.bind_pattern(
+                  inner,
+                  match numeric_view_pattern_type(name) {
+                    Some(TyByte) => ResByte
+                    Some(TyUInt16) => ResUInt16
+                    Some(TyInt16) => ResInt16
+                    Some(TyUInt) => ResUInt
+                    Some(TyInt) => ResInt
+                    Some(TyUInt64) => ResUInt64
+                    Some(TyInt64) => ResInt64
+                    Some(TyFloat) => ResFloat
+                    Some(TyDouble) => ResDouble
+                    _ =>
+                      raise FrontendError(
+                        "internal lowering error: unknown numeric view pattern '\{name}'",
+                      )
+                  },
+                  num_value,
+                  env,
+                  scope,
+                  loops,
+                )
+                back = back + numeric_view_pattern_width(name)
               }
               _ => {
                 let element_value = self.builder.createLoad(
@@ -31874,6 +32079,8 @@ fn Lowerer::cell_back_pattern_bindings(
         _ => ()
       }
     SPV128Load(_, inner) =>
+      self.cell_back_pattern_bindings(inner, ty, env, mut_env, scope)
+    SPNumLoad(_, inner) =>
       self.cell_back_pattern_bindings(inner, ty, env, mut_env, scope)
     SPOr(branches) =>
       if branches.length() > 0 {
