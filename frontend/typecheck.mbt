@@ -29618,6 +29618,34 @@ fn resolve_imported_package(
       ),
     )
   }
+  // `Type::method` declarations of nested imports, keyed by
+  // `<nested alias>__Type::method` so this package's bodies can
+  // call them in the `@alias.Type::method` spelling (or take
+  // them as function values) at extraction time, exactly as
+  // `collect_imported_methods` seeds the top-level package.
+  // Without this the `Package(pkg)` constructor arm and the
+  // `Method` arm miss the index and `@buffer.Buffer(...)` falls
+  // through to enum construction.
+  let nested_imported_methods : Map[String, String] = Map([])
+  for (nested_alias, nested_surface) in nested.to_array() {
+    for (key, internal) in nested_surface.builtin_methods.to_array() {
+      nested_imported_methods.set(nested_alias + "__" + key, internal)
+    }
+  }
+  let (imported, imported_ctx) = extract_program_with_prefix(
+    src,
+    Some(alias_),
+    target,
+    import_sources,
+    nested_imported_methods,
+    trait_non_receiver,
+    nested_trait_arities,
+  )
+  if imported.effects.length() != 0 {
+    raise FrontendError(
+      "imported package '\{path}' declares effects; only `pub fn`, `pub struct`/`pub enum`, `pub trait` and `impl` declarations can be imported in the subset",
+    )
+  }
   // A using binding must name a symbol of the package it imports:
   // a function or constant for `Value`/`Const`, a type/trait for
   // `Type`/`Trait` (the latter checked by mangled name against the

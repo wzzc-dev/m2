@@ -4337,10 +4337,20 @@ fn Lowerer::lower_expr(
     TEByteConv(argument) => {
       // `Byte(x)` / `.to_byte()`: core's `Int32::to_byte` keeps the
       // low 8 bits; `Byte` inputs pass through (already in range).
+      // A 64-bit integer argument (core `UInt64::to_byte`,
+      // `Int64::to_byte`) must be truncated to the i32 container
+      // first: `normalize_int16` masks with an i32 constant, and
+      // an `and` between an i64 value and an i32 constant is a
+      // type error in the IR builder.
       let value = self.lower_as_value(
         argument, env, mut_env, loops, "'Byte(...)' / '.to_byte()' argument",
       )
-      Some(self.normalize_int16(value, ResByte))
+      let narrowed = match argument.ty {
+        ResInt64 | ResUInt64 =>
+          self.builder.createTrunc(value, (self.i32_ty : &@IR.IntegerType))
+        _ => value
+      }
+      Some(self.normalize_int16(narrowed, ResByte))
     }
     TELNot(argument) => {
       // `x.lnot()`: bitwise NOT within the operand's width. `xor`

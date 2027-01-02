@@ -9086,16 +9086,29 @@ fn extract_expr(
             }
             SBytesToString(extract_expr(self, ctx), offset, len)
           } else if method_name.name == "to_bytes" {
-            if args.length() != 0 {
+            // `Buffer::to_bytes` (core `moonbitlang/core/buffer`,
+            // reached through the transitive prelude seed) is a
+            // declared `Type::method` on a non-String receiver,
+            // not the String conversion: route through the
+            // declaration dispatch, exactly as for
+            // `to_unchecked_string` above. Only the zero-argument
+            // form can be a declaration call; labelled spellings
+            // fall through to the arity error below.
+            if has_builtin_method_except_head(ctx, "to_bytes", 0, "String") {
+              let (positional, labelled) = extract_call_args(args, loc, ctx)
+              SMethodCall(
+                extract_expr(self, ctx),
+                "to_bytes",
+                positional,
+                labelled,
+              )
+            } else if args.length() != 0 {
               raise error_at(
                 loc, "'.to_bytes()' takes no arguments in the subset",
               )
+            } else {
+              SStringToBytes(extract_expr(self, ctx))
             }
-            // Typecheck dispatches on the receiver type:
-            // `String` lowers to `TEStringToBytes`, while a
-            // declared `Type::method` named `to_bytes` (e.g.
-            // `Buffer::to_bytes`) goes through `builtin_methods`.
-            SStringToBytes(extract_expr(self, ctx))
           } else if method_name.name == "to_array" {
             if args.length() != 0 {
               raise error_at(
@@ -14233,6 +14246,143 @@ fn extract_program_with_prefix_test_mode(
       None => ()
     }
   }
+  // The prelude re-exports `Buffer` (core `moonbitlang/core/buffer`)
+  // as a bare name, but the importing package never imports the
+  // buffer package directly, so the direct-import scan above never
+  // sees `Buffer::Buffer` / `Buffer::write_uint64_*` /
+  // `Buffer::to_bytes`. A main-package body spelling `Buffer(...)`
+  // would then extract as an enum construction, and dot calls on
+  // the result would have no declaration to dispatch to. Seed the
+  // whitelisted prelude receivers from every reachable import's
+  // source (recursing into nested imports, first occurrence wins)
+  // so the `Constr` bare-constructor route and dot-call arity
+  // gates resolve exactly as if the package were imported
+  // directly. This mirrors the import scan above, keyed by the
+  // bare `Receiver::method` spelling; the declaration keeps the
+  // nested package's own mangled name. Only the top-level
+  // package is seeded: imported packages reach `Buffer` through
+  // their own `imported_methods` index. A local `Buffer` struct
+  // or enum variant of the same spelling shadows the prelude
+  // name, like a local `Ref` variant shadows the `Ref` seed.
+  let mut local_buffer_declared = false
+  for impl_ in impls {
+    match impl_ {
+      TopTypeDef(decl) =>
+        if cfg_accepted(decl.attrs, target) {
+          if decl.tycon == "Buffer" {
+            local_buffer_declared = true
+          }
+          match decl.components {
+            Variant(constrs) | Error(EnumPayload(constrs)) =>
+              for constr in constrs.to_array() {
+                if constr.name.name == "Buffer" {
+                  local_buffer_declared = true
+                }
+              }
+            _ => ()
+          }
+        }
+      _ => ()
+    }
+  }
+  if prefix is None && !local_buffer_declared {
+    fn seed_prelude_transitive(
+      path : String,
+      alias_ : String,
+      visited : Map[String, Bool],
+    ) -> Unit raise FrontendError {
+      if visited.contains(path) {
+        return
+      }
+      visited.set(path, true)
+      match import_sources.get(path) {
+        Some(imp_src) => {
+          let (_, imp_rewritten) = parse_effect_declarations(imp_src)
+          let imp_impls = parse_impls(imp_rewritten)
+          for imp in collect_import_ctx(imp_impls).imports {
+            seed_prelude_transitive(imp.path, imp.alias_, visited)
+          }
+          for impl_ in imp_impls {
+            match impl_ {
+              TopFuncDef(fun_decl~, ..) =>
+                if cfg_accepted(fun_decl.attrs, target) &&
+                  intrinsic_attr_name_no_raise(fun_decl) is None {
+                  match fun_decl.type_name {
+                    Some(type_name) =>
+                      match builtin_receiver_name(type_name) {
+                        Some(recv) =>
+                          if builtin_receiver_key(recv) == "Buffer" {
+                            let key =
+                              builtin_receiver_key(recv) + "::" + fun_decl.name.name
+                            if !builtin_methods.contains(key) {
+                              let param_count = match fun_decl.decl_params {
+                                Some(parameter_list) => parameter_list.length()
+                                None => 0
+                              }
+                              builtin_methods.set(
+                                key,
+                                imported_name(
+                                  alias_,
+                                  builtin_internal_receiver_name(recv) +
+                                  "::" +
+                                  fun_decl.name.name,
+                                ),
+                              )
+                              builtin_method_arities.set(key, param_count)
+                            }
+                          }
+                        None => ()
+                      }
+                    None => ()
+                  }
+                }
+              _ => ()
+            }
+          }
+        }
+        None => ()
+      }
+    }
+    let visited : Map[String, Bool] = Map([])
+    for imp in collected.imports {
+      seed_prelude_transitive(imp.path, imp.alias_, visited)
+    }
+  }
+  // The builtin `Ref::Ref` constructor is synthesized by
+  // `check_program` (the prelude re-export is never merged), but
+  // the bare spelling `Ref(x)` parses as a `Constr`, which only
+  // routes to a function call when `builtin_methods` already
+  // knows the `Ref::Ref` key. Seed it here (first occurrence
+  // wins, mirroring the import scan above) so packages that do
+  // not import `moonbitlang/core/ref` still extract `Ref(x)` as
+  // a call; packages that do import it keep the import scan's
+  // mangled value. A local enum variant named `Ref` (`Link {
+  // Ref(CycleNode) }`) shadows the builtin, exactly like a local
+  // `Option` declaration shadows the builtin enum, so the seed
+  // is skipped when any local `Variant`/`Error` declaration has
+  // a variant called `Ref`.
+  let mut local_ref_variant = false
+  for impl_ in impls {
+    match impl_ {
+      TopTypeDef(decl) =>
+        if cfg_accepted(decl.attrs, target) {
+          match decl.components {
+            Variant(constrs) | Error(EnumPayload(constrs)) =>
+              for constr in constrs.to_array() {
+                if constr.name.name == "Ref" {
+                  local_ref_variant = true
+                }
+              }
+            _ => ()
+          }
+        }
+      _ => ()
+    }
+  }
+  if !builtin_methods.contains("Ref::Ref") && !local_ref_variant {
+    builtin_methods.set("Ref::Ref", "Ref::Ref")
+    builtin_method_arities.set("Ref::Ref", 1)
+  }
   let ctx : ExtractCtx = {
     imports: collected.imports,
     usings: collected.usings,
@@ -17176,6 +17326,33 @@ fn extract_inline_prim_impl(
     self_mutable: false,
     is_blanket: false,
   }
+}
+
+///|
+/// Whether a declared `Type::method` named `method` taking
+/// `arity` arguments exists on a receiver other than `excluded`
+/// (the head of its key): the `to_bytes` DotApply arm uses it to
+/// tell `Buffer::to_bytes` (a declaration on a non-String
+/// receiver) apart from the `String::to_bytes` dedicated lowering.
+fn has_builtin_method_except_head(
+  ctx : ExtractCtx,
+  method : String,
+  arity : Int32,
+  excluded : String,
+) -> Bool {
+  let suffix = "::" + method
+  for (key, count) in ctx.builtin_method_arities.iter() {
+    if count == arity + 1 &&
+      key.length() > suffix.length() &&
+      key.substring(start=key.length() - suffix.length(), end=key.length()) ==
+      suffix {
+      let recv = key.substring(start=0, end=key.length() - suffix.length())
+      if builtin_receiver_key(recv) != excluded {
+        return true
+      }
+    }
+  }
+  false
 }
 
 ///|
