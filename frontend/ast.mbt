@@ -396,6 +396,17 @@ priv enum SubExpr {
   /// argument are routed here; zero-argument associated functions
   /// (`Default::default`) keep the `unsupported` rejection.
   STraitStaticCall(String, String, Array[SubExpr])
+  /// A constructor-style trait method call through a generic
+  /// type parameter (`A::from_json(json, path)` inside
+  /// `impl[A : FromJson] FromJson for List[A]`): the type
+  /// parameter's name, method name and arguments. The head is
+  /// not a trait name, so typecheck binds the parameter's
+  /// constraint trait (`A : FromJson`) to the method's impl
+  /// and instantiates it for the concrete argument of `A` at
+  /// the enclosing generic instantiation, exactly as a dot
+  /// call on an `A` value would. See `STraitStaticCall` for the
+  /// trait-head spelling.
+  STraitParamCall(String, String, Array[SubExpr])
   /// A call with labelled/optional arguments (`f(x, name=v, name~,
   /// name?=v)`): the positional arguments in order, then the
   /// labelled ones as `(label, value, is_question_form)` triples.
@@ -1768,6 +1779,18 @@ priv struct ExtractCtx {
   /// Filled by `extract_program_with_prefix` before any function
   /// is extracted.
   local_traits : Array[String]
+  /// Names of every generic type parameter declared with a trait
+  /// constraint anywhere in this package (`fn[T : Trait]`,
+  /// `impl[T : Trait]`, `trait` quantifiers): a qualified
+  /// `T::method(...)` call routes to `STraitParamCall` only when
+  /// the head is one of these (an unconstrained parameter or a
+  /// concrete type keeps the `unsupported` rejection). The
+  /// constraint trait itself is re-derived at typecheck from
+  /// the enclosing generic declaration's constraints, so only
+  /// the name set is needed here. Filled by
+  /// `extract_program_with_prefix` before any function is
+  /// extracted.
+  type_param_constraints : Array[String]
   /// Type aliases (`type Alias[T, ...] = Target`) of this package,
   /// keyed by alias name. `extract_type` expands a reference to an
   /// alias by substituting its type arguments into the stored target
@@ -7099,6 +7122,17 @@ fn extract_expr(
                 // spellings resolve through `builtin_methods` /
                 // dedicated desugars above.
                 STraitStaticCall(type_name, method_name.name, arguments)
+              } else if ctx.type_param_constraints.contains(bare_receiver) {
+                // A constructor-style trait method through a
+                // generic type parameter (`A::from_json(json,
+                // path)` inside `impl[A : @json.FromJson]
+                // @json.FromJson for List[A]`): the head is a
+                // type parameter, not a trait, so dispatch on
+                // the parameter's constraint trait at typecheck
+                // (the enclosing generic instantiation fixes
+                // `A` concretely). A non-constrained parameter
+                // head keeps the rejection below.
+                STraitParamCall(bare_receiver, method_name.name, arguments)
               } else {
                 raise error_at(
                   loc,
@@ -14317,6 +14351,20 @@ fn extract_program_with_prefix_test_mode(
   let collected = collect_import_ctx_test_mode(impls, test_mode)
   let local_funcs : Array[String] = []
   let local_traits : Array[String] = []
+  // Every generic type parameter declared with a trait
+  // constraint (a `T::method` head routes to `STraitParamCall`
+  // only for these; see `ExtractCtx.type_param_constraints`).
+  let type_param_constraints : Array[String] = []
+  fn collect_param_constraints(
+    quantifiers : @list.List[@syntax.TypeVarBinder],
+  ) -> Unit {
+    for binder in quantifiers.to_array() {
+      if binder.constraints.length() != 0 &&
+        !type_param_constraints.contains(binder.name) {
+        type_param_constraints.push(binder.name)
+      }
+    }
+  }
   for impl_ in impls {
     match impl_ {
       TopFuncDef(fun_decl~, ..) =>
@@ -14324,10 +14372,21 @@ fn extract_program_with_prefix_test_mode(
         // its name never enters the index either.
         if cfg_accepted(fun_decl.attrs, target) {
           local_funcs.push(fun_decl.name.name)
+          collect_param_constraints(fun_decl.quantifiers)
         }
       TopTrait(decl) =>
         if cfg_accepted(decl.attrs, target) {
           local_traits.push(decl.name.name)
+        }
+      TopImpl(
+        quantifiers~,
+        method_quantifiers~,
+        attrs~,
+        ..,
+      ) =>
+        if cfg_accepted(attrs, target) {
+          collect_param_constraints(quantifiers)
+          collect_param_constraints(method_quantifiers)
         }
       _ => ()
     }
@@ -14609,6 +14668,7 @@ fn extract_program_with_prefix_test_mode(
     const_table: Map([]),
     local_funcs,
     local_traits,
+    type_param_constraints,
     intrinsic_methods,
     builtin_methods,
     builtin_method_arities,
@@ -16198,6 +16258,7 @@ fn collect_import_ctx_test_mode(
     const_table: Map([]),
     local_funcs: [],
     local_traits: [],
+    type_param_constraints: [],
     intrinsic_methods: Map([]),
     builtin_methods: Map([]),
     builtin_method_arities: Map([]),

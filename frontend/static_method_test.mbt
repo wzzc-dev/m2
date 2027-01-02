@@ -263,6 +263,69 @@ test "Compare::compare dispatches through the Compare impl of the argument type"
 }
 
 ///|
+/// Constructor-style trait method through a type parameter
+/// (`A::from_json(json, path)` inside `impl[A : FromJson]
+/// FromJson for List[A]`): the enclosing generic instantiation
+/// binds `A` concretely, and the call dispatches to that type's
+/// receiver-less impl with a `TEUnitLit` receiver placeholder,
+/// exactly as the `FromJson::from_json` head does.
+test "type parameter trait method dispatches through the bound impl" {
+  let source =
+    #|trait FromJson {
+    #|  fn from_json(data : Json, tag : Int32) -> Self
+    #|}
+    #|struct Json {
+    #|  v : Int32
+    #|}
+    #|impl FromJson for Int32 with fn from_json(data : Json, tag : Int32) -> Int32 {
+    #|  data.v + tag
+    #|}
+    #|impl[A : FromJson] FromJson for Array[A] with fn from_json(
+    #|  data : Json,
+    #|  tag : Int32,
+    #|) -> Array[A] {
+    #|  let elem = A::from_json(data, tag)
+    #|  Array::make(1, elem)
+    #|}
+    #|fn [A : FromJson] decode(seed : Array[A], data : Json, tag : Int32) -> Array[A] {
+    #|  let elem = A::from_json(data, tag)
+    #|  let mut xs = seed
+    #|  xs.push(elem)
+    #|  xs
+    #|}
+    #|fn build_int() {
+    #|  let inner : Array[Int32] = Array::make(0, 0)
+    #|  let seed : Array[Array[Int32]] = [inner]
+    #|  let _ = decode(seed, Json::{ v: 1 }, 2)
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @impl_FromJson_Int32_from_json(ptr %data, i32 %tag)")
+  assert_has(ir, "define ptr @impl_FromJson_Array__Int_from_json(")
+  assert_has(ir, "call ptr @impl_FromJson_Array__Int_from_json(")
+  assert_has(ir, "call i32 @impl_FromJson_Int32_from_json(")
+  let _ = riscv_of(source)
+  let _ = aarch64_of(source)
+}
+
+///|
+test "type parameter trait method without a constraint is rejected" {
+  let source =
+    #|trait FromJson {
+    #|  fn from_json(data : Json, tag : Int32) -> Self
+    #|}
+    #|struct Json {
+    #|  v : Int32
+    #|}
+    #|fn [T] use_t(data : Json, tag : Int32) -> Int32 {
+    #|  T::from_json(data, tag)
+    #|}
+  expect_failure(
+    source,
+    "unsupported 'T::from_json' in the subset",
+  )
+}
+
+///|
 test "trait static calls reject unknown traits, unknown impls and zero-argument forms" {
   let source =
     #|trait Hash {

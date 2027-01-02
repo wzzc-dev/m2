@@ -6540,6 +6540,8 @@ fn expr_contains_break_to(expr : SubExpr, target : String) -> Bool {
     SArrayUninitMake(len) => expr_contains_break_to(len, target)
     STraitStaticCall(_, _, arguments) =>
       subexprs_contain_break_to(arguments, target)
+    STraitParamCall(_, _, arguments) =>
+      subexprs_contain_break_to(arguments, target)
     SFixedArrayMakei(len, fun) =>
       expr_contains_break_to(len, target) || expr_contains_break_to(fun, target)
     SArrayMakei(len, fun) =>
@@ -6914,6 +6916,19 @@ priv struct CheckCtx {
   /// `SField`/`SFieldSet` use it to reject direct access to
   /// `priv` fields of a struct declared in another package.
   mut current_func_prefix : String
+  /// `(type parameter name, constraint trait name)` pairs of the
+  /// generic declaration whose body is being checked, plus the
+  /// concrete type bound to each parameter by the enclosing
+  /// instantiation (`param_bindings`). Set only while checking
+  /// an instantiated generic function/impl (the worklist calls
+  /// in `check_program`); empty for plain declarations, so a
+  /// `T::method` head outside a generic body is rejected. A
+  /// `STraitParamCall` resolves its trait from `param_constraints`
+  /// and its self type from `param_bindings` (see the arm's
+  /// comment). Restored after the body, like
+  /// `current_func_prefix`.
+  mut param_constraints : Array[(String, String)]
+  mut param_bindings : Map[String, Ty]
   /// Set while checking a blanket impl template, whose receiver
   /// and parameter types spell the trait's `Self` placeholder.
   /// `resolve_decl_ty` keeps `TyNamed("Self")` un-resolved only
@@ -24140,6 +24155,186 @@ fn check_expr_mut_try(
         ty_to_res(resolve_decl_ty(call_ret, ctx)),
       )
     }
+    STraitParamCall(param, method, arguments) => {
+      // A constructor-style trait method through a generic type
+      // parameter (`A::from_json(json, path)` inside
+      // `impl[A : FromJson] FromJson for List[A]`): the head is
+      // a type parameter, so the method's trait is the
+      // parameter's constraint on the enclosing generic
+      // declaration and the self type is the concrete type the
+      // enclosing instantiation bound to it (`ctx.param_bindings`,
+      // set by the `check_program` worklists while checking an
+      // instantiated generic body). Dispatch like a dot call on
+      // a value of that type, but the impl is receiver-less:
+      // the call lowers as a `TEImplCall` to the impl function
+      // with a `TEUnitLit` receiver placeholder, exactly as the
+      // receiver-less `STraitStaticCall` branch does.
+      let mut trait_name : String? = None
+      for (pair_param, pair_trait) in ctx.param_constraints {
+        if pair_param == param {
+          trait_name = Some(pair_trait)
+        }
+      }
+      let trait_name = match trait_name {
+        Some(trait_name) => trait_name
+        None =>
+          raise FrontendError(
+            "type parameter '\{param}' has no trait constraint for method '\{method}'",
+          )
+      }
+      if !ctx.traits.contains(trait_name) {
+        raise FrontendError(
+          "static call '\{param}::\{method}' requires unknown trait '\{trait_name}'",
+        )
+      }
+      let self_ty = match ctx.param_bindings.get(param) {
+        Some(ty) => ty
+        None =>
+          raise FrontendError(
+            "type parameter '\{param}' is not bound in the enclosing instantiation",
+          )
+      }
+      let trait_decl = ctx.traits.get(trait_name).unwrap()
+      let trait_method = match find_trait_method(trait_decl, method) {
+        Some(method_) => method_
+        None =>
+          raise FrontendError("trait '\{trait_name}' has no method '\{method}'")
+      }
+      if arguments.length() != trait_method.params.length() {
+        raise FrontendError(
+          "static call '\{param}::\{method}' expects \{trait_method.params.length()} argument(s), got \{arguments.length()}",
+        )
+      }
+      // Resolve the impl for `self_ty`: `find_impl` returns a
+      // concrete impl or a generic template (e.g. `impl[X]
+      // FromJson for Array[X]` for an `Array[Int]` binding); the
+      // template's quantifiers bind from the self type and the
+      // arguments, exactly as the dot-call path binds them from
+      // the receiver.
+      let self_base = match impl_base_name(self_ty) {
+        Some(base) => base
+        None =>
+          raise FrontendError(
+            "static call '\{param}::\{method}' is not supported for Self type \{ty_name(self_ty)} in the subset",
+          )
+      }
+      let impl_decl = match find_impl(ctx, self_base, method) {
+        Some(decl) if decl.trait_name == trait_name => decl
+        _ =>
+          raise FrontendError(
+            "no impl of method '\{method}' for type '\{ty_name(self_ty)}' of trait '\{trait_name}'",
+          )
+      }
+      if impl_decl.is_blanket {
+        raise FrontendError(
+          "static call '\{param}::\{method}' on a blanket impl for '\{self_base}' is not supported in the subset",
+        )
+      }
+      if !impl_decl.has_self_param {
+        // Receiver-less impl: bind the impl's quantifiers from
+        // the self type, check the arguments against the impl's
+        // parameters, and instantiate the impl for the worklist
+        // (mirroring the generic `SMethodCall` branch, but with
+        // no receiver argument to unify).
+        let bindings : Map[String, Ty] = Map([])
+        unify_ty(
+          impl_decl.self_ty, self_ty, bindings,
+          "static call '\{param}::\{method}' Self type",
+        )
+        let typed_args : Array[TypedExpr] = []
+        let mut index = 0
+        for arg in arguments {
+          let typed = check_expr_mut_try(
+            arg, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+            resume_ty, ctx, expected, in_try,
+          )
+          match typed.ty {
+            ResNever =>
+              raise FrontendError(
+                "argument \{index + 1} of method '\{method}': expected \{ty_name(impl_decl.params[index].1)}, but the expression never returns (it always returns)",
+              )
+            _ =>
+              unify_ty(
+                resolve_decl_ty(impl_decl.params[index].1, ctx),
+                res_to_ty(typed.ty),
+                bindings,
+                "argument \{index + 1} of method '\{method}'",
+              )
+          }
+          typed_args.push(typed)
+          index = index + 1
+        }
+        require_all_bound(
+          {
+            type_params: impl_decl.type_params + impl_decl.impl_type_params,
+            constraints: impl_decl.constraints,
+            params: [],
+            param_names: [],
+            param_kinds: [],
+            ret: TyUnit,
+            err_ty: None,
+          },
+          bindings,
+          method,
+        )
+        check_constraints(impl_decl.constraints, bindings, method, ctx)
+        check_constraints(impl_decl.impl_constraints, bindings, method, ctx)
+        let method_values : Array[Ty] = []
+        for type_param in impl_decl.type_params {
+          method_values.push(bindings.get(type_param).unwrap())
+        }
+        let impl_values : Array[Ty] = []
+        for type_param in impl_decl.impl_type_params {
+          impl_values.push(bindings.get(type_param).unwrap())
+        }
+        let all_values = method_values + impl_values
+        let instantiated = instantiate_impl(impl_decl, all_values, ctx)
+        let base_name = impl_func_name(impl_decl)
+        let key = impl_instance_name(impl_decl, impl_values, method_values)
+        if !ctx.impl_seen.contains(key) {
+          ctx.impl_seen.set(key, true)
+          ctx.impl_records.push((base_name, all_values))
+        }
+        let call_ret = match instantiated.ret {
+          TyUnit => {
+            // The impl omits the return type (the trait's `Self`
+            // return): substitute the trait method's return with
+            // the instantiation and spell `Self` as the concrete
+            // self type, exactly as the dot-call path does.
+            match
+              subst_ty(
+                trait_method.ret,
+                impl_decl.type_params + impl_decl.impl_type_params,
+                all_values,
+              ) {
+              TyNamed(name) if name == "Self" =>
+                if impl_decl.is_builtin {
+                  instantiated.self_ty
+                } else {
+                  match instantiated.self_ty {
+                    TyTuple(_) => instantiated.self_ty
+                    _ => TyNamed(self_base)
+                  }
+                }
+              other => other
+            }
+          }
+          other => other
+        }
+        mk(
+          TEImplCall(key, mk(TEUnitLit, ResUnit), typed_args),
+          ty_to_res(resolve_decl_ty(call_ret, ctx)),
+        )
+      } else {
+        // Receiver-style impl method called through the
+        // parameter head: the self value is absent from the
+        // call (the trait method takes `Self` as a real
+        // parameter), so the spelling cannot supply it.
+        raise FrontendError(
+          "static call '\{param}::\{method}' on a receiver-style impl for '\{self_base}' is not supported in the subset",
+        )
+      }
+    }
     SMethodCall(receiver, method, arguments, labelled) => {
       // The receiver is typed without the enclosing `expected`:
       // the method result's type must not retype a numeric
@@ -25548,6 +25743,10 @@ fn collect_free_vars(
       }
     }
     STraitStaticCall(_, _, arguments) =>
+      for arg in arguments {
+        collect_free_vars(arg, bound, out)
+      }
+    STraitParamCall(_, _, arguments) =>
       for arg in arguments {
         collect_free_vars(arg, bound, out)
       }
@@ -30341,6 +30540,10 @@ fn collect_name_refs(
       for arg in arguments {
         collect_name_refs(arg, bound, out)
       }
+    STraitParamCall(_, _, arguments) =>
+      for arg in arguments {
+        collect_name_refs(arg, bound, out)
+      }
     SLabelledCall(name, positional, labelled) => {
       record(name)
       for arg in positional {
@@ -31915,6 +32118,8 @@ fn rewrite_reexport_refs(
     SCall(name, arguments) => SCall(rewrite_name(name), rewrite_each(arguments))
     STraitStaticCall(trait_name, method, arguments) =>
       STraitStaticCall(trait_name, method, rewrite_each(arguments))
+    STraitParamCall(param, method, arguments) =>
+      STraitParamCall(param, method, rewrite_each(arguments))
     SLabelledCall(name, positional, labelled) =>
       SLabelledCall(
         rewrite_name(name),
@@ -33120,6 +33325,8 @@ fn rewrite_variant_refs(
     }
     STraitStaticCall(trait_name, method, arguments) =>
       STraitStaticCall(trait_name, method, rewrite_each(arguments))
+    STraitParamCall(param, method, arguments) =>
+      STraitParamCall(param, method, rewrite_each(arguments))
     SLabelledCall(name, positional, labelled) =>
       SLabelledCall(
         name,
@@ -37697,6 +37904,8 @@ fn check_program(
       current_func_prefix: "",
       allow_self_placeholder: false,
       raising_calls: Map([]),
+      param_constraints: [],
+      param_bindings: Map([]),
     })
   }
   let impls : Map[String, SubImpl] = Map([])
@@ -38182,6 +38391,8 @@ fn check_program(
     stringbuilder_used: false,
     hasher_used: false,
     current_func_prefix: "",
+    param_constraints: [],
+    param_bindings: Map([]),
     allow_self_placeholder: false,
     raising_calls: Map([]),
   }
@@ -38428,9 +38639,22 @@ fn check_program(
         ret: renamed.ret,
         err_ty: renamed.err_ty,
       })
+      // `STraitParamCall` heads (`T::from_json`) resolve against
+      // the enclosing instantiation's parameter bindings; set
+      // them for this body and restore afterwards.
+      let saved_constraints = ctx.param_constraints
+      let saved_bindings = ctx.param_bindings
+      ctx.param_constraints = base.constraints
+      let bindings_map : Map[String, Ty] = Map([])
+      for (param, value) in base.type_params.zip(values) {
+        bindings_map.set(param, value)
+      }
+      ctx.param_bindings = bindings_map
       typed_funcs.push(
         check_one_func(renamed, sigs, generic, records, seen, effects, ctx),
       )
+      ctx.param_constraints = saved_constraints
+      ctx.param_bindings = saved_bindings
     }
     // Worklist over generic impl instantiations discovered by method
     // call sites (see SMethodCall). Each instance is checked once.
@@ -38475,11 +38699,26 @@ fn check_program(
         i = i + 1
       }
       let instance_name = impl_instance_name(base, impl_values, method_values)
+      // `STraitParamCall` heads (`A::from_json`) resolve against
+      // the enclosing instantiation's parameter bindings; set
+      // them for this body and restore afterwards.
+      let saved_constraints = ctx.param_constraints
+      let saved_bindings = ctx.param_bindings
+      ctx.param_constraints = base.constraints + base.impl_constraints
+      let bindings_map : Map[String, Ty] = Map([])
+      for (param, value) in (base.type_params + base.impl_type_params).zip(
+        values,
+      ) {
+        bindings_map.set(param, value)
+      }
+      ctx.param_bindings = bindings_map
       typed_funcs.push(
         check_impl_with_name(
           instantiated, instance_name, sigs, generic, records, seen, effects, ctx,
         ),
       )
+      ctx.param_constraints = saved_constraints
+      ctx.param_bindings = saved_bindings
     }
   }
   // Seeded Eq / Compare prim impls are checked only after the
