@@ -8745,12 +8745,47 @@ fn extract_expr(
             // declared method on a user type whose initial value
             // is positional (core's `Tree::fold(self, acc, f)`)
             // and falls through to the generic `SMethodCall`
-            // dispatch below.
+            // dispatch below. A `fold` whose function argument is
+            // labelled by name (`right.fold(init=..., f)`, core
+            // `SortedSet::fold(self, init~, f)`) is likewise a
+            // declared `Type::fold`: `SIterFold` only carries a
+            // positional function expression, so route it through
+            // `SMethodCall` and let the declared signature bind
+            // the labelled arguments.
+            let mut has_non_init_labelled = false
+            for arg in args.to_array() {
+              match arg.kind {
+                Labelled(label, ..) | LabelledPun(label) =>
+                  if label.name != "init" {
+                    has_non_init_labelled = true
+                  }
+                LabelledOption(label~) | LabelledOptionPun(label~) =>
+                  if label.name != "init" {
+                    has_non_init_labelled = true
+                  }
+                _ => ()
+              }
+            }
+            if has_non_init_labelled {
+              let (arguments, labelled) = extract_call_args(args, loc, ctx)
+              return SMethodCall(
+                extract_expr(self, ctx),
+                method_name.name,
+                arguments,
+                labelled,
+              )
+            }
             let mut init_arg : SubExpr? = None
             let mut fun_arg : SubExpr? = None
             for arg in args.to_array() {
               match arg.kind {
                 Labelled(label, ..) if label.name == "init" =>
+                  init_arg = Some(extract_expr(arg.value, ctx))
+                LabelledOption(label~) if label.name == "init" =>
+                  init_arg = Some(extract_expr(arg.value, ctx))
+                LabelledOptionPun(label~) if label.name == "init" =>
+                  init_arg = Some(extract_expr(arg.value, ctx))
+                LabelledPun(label) if label.name == "init" =>
                   init_arg = Some(extract_expr(arg.value, ctx))
                 Positional =>
                   match fun_arg {

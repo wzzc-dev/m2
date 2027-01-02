@@ -515,3 +515,32 @@ test "qualified @list.List::union_with declaration dispatches dot calls" {
   assert_has(ir, "call i32 @list__List__measure__Int")
   assert_not_has(ir, "wzzc_dev__List")
 }
+
+///|
+test "labelled fold on a declared Type::fold dispatches to the declaration" {
+  // Core `immut/sorted_set` `SortedSet::fold(self, init~, f)`
+  // recurses with `right.fold(init=f(...), f)`: the function
+  // argument is spelled by name (`f`), not positionally, so the
+  // fixed-shape `SIterFold` arm cannot represent it.
+  let source =
+    #|pub enum Tree[A] {
+    #|  Empty
+    #|  Node(Tree[A], A, Tree[A])
+    #|}
+    #|pub fn[A, B] Tree::fold(
+    #|  self : Tree[A],
+    #|  init~ : B,
+    #|  f : (B, A) -> B raise?,
+    #|) -> B raise? {
+    #|  match self {
+    #|    Empty => init
+    #|    Node(left, value, right) => right.fold(init=f(left.fold(init~, f), value), f)
+    #|  }
+    #|}
+    #|pub fn sum(t : Tree[Int], f : (Int, Int) -> Int raise?) -> Int raise? {
+    #|  t.fold(init=0, f)
+    #|}
+  let ir = ir_of(source)
+  assert_has(ir, "define i32 @Tree__fold__Int_Int")
+  assert_has(ir, "call i32 @Tree__fold__Int_Int")
+}

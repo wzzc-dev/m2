@@ -7362,6 +7362,49 @@ fn check_builtin_method_call(
         rest.push(entry)
       }
     }
+    if raw_sig.type_params.length() != 0 {
+      // A generic method (`SortedSet::fold(self, init~, f)`):
+      // bind the receiver's type parameters from the receiver,
+      // then unify the remaining arguments against the parameter
+      // patterns (as `check_generic_labelled_args` does) and
+      // instantiate, so the result type and `TECall` name carry
+      // the concrete type arguments.
+      let bindings : Map[String, Ty] = Map([])
+      unify_ty(
+        raw_sig.params[0],
+        res_to_ty(receiver_typed.ty),
+        bindings,
+        "receiver of method '\{method}'",
+      )
+      let (checked_rest, instance_name, ret_res) = check_generic_labelled_args(
+        rest,
+        raw_sig,
+        env,
+        mut_env,
+        loops,
+        sigs,
+        ret_ty,
+        generic,
+        records,
+        seen,
+        effects,
+        resume_ty,
+        ctx,
+        expected,
+        in_try,
+        func.name,
+      )
+      let typed_args : Array[TypedExpr] = [receiver_typed]
+      for checked in checked_rest {
+        typed_args.push(checked)
+      }
+      if typed_args.length() != raw_sig.params.length() {
+        raise FrontendError(
+          "internal typecheck error: labelled method call '\{method}' resolved to \{typed_args.length()} argument(s) for \{raw_sig.params.length()} parameter(s)",
+        )
+      }
+      return mk(TECall(instance_name, typed_args), ret_res)
+    }
     let checked_rest = check_resolved_labelled_args(
       rest,
       raw_sig,
@@ -15844,42 +15887,85 @@ fn check_expr_mut_try(
       // A container receiver (e.g. a `FixedArray` field,
       // `self.tail.fold(init=acc, f)` in core's `Vector::fold`)
       // adapts through `TEIter`, like the eager `all`/`any` forms.
-      let target_typed = check_iter_receiver(
-        target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected, "'.fold()' on an iterator", true,
-      )
-      let elem_ty = match target_typed.ty {
-        ResIter(elem) => elem
-        _ =>
-          raise FrontendError(
-            "internal typecheck error: '.fold()' receiver is not an Iter",
-          )
+      // A receiver that is neither an `Iter` nor an adaptable
+      // container is a declared `Type::fold` on a user enum
+      // (`Tree::fold(self, init~, f)`, core `immut/sorted_set`'s
+      // `SortedSet::fold`): extraction cannot tell the two
+      // shapes apart (`init~` + one positional function argument
+      // is the same spelling), so fall back to the declaration
+      // through the ordinary builtin-method path, with `init`
+      // labelled and `fun` positional.
+      let target_probe = try {
+        Some(
+          check_expr_mut_try(
+            target, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+            resume_ty, ctx, expected, in_try,
+          ),
+        )
+      } catch {
+        FrontendError(_) => None
       }
-      let init_typed = check_expr_mut_try(
-        init, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected, in_try,
-      )
-      let acc_ty = init_typed.ty
-      let fun_typed = check_expr_mut_try(
-        fun, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
-        resume_ty, ctx, expected, in_try,
-      )
-      match fun_typed.ty {
-        ResFn(params, ret, err_ty) => {
-          if params.length() != 2 ||
-            !res_eq(params[0], acc_ty) ||
-            !res_eq(params[1], elem_ty) ||
-            !res_eq(ret, acc_ty) {
-            raise FrontendError(
-              "'.fold()' function must take ( \{res_name(acc_ty)}, \{res_name(elem_ty)} ) and return \{res_name(acc_ty)}, found \{res_name(fun_typed.ty)}",
-            )
+      let target_typed = match target_probe {
+        Some(typed) =>
+          match typed.ty {
+            ResIter(_) | ResArray(_) | ResFixedArray(_) | ResReadOnlyArray(_) =>
+              Some(typed)
+            _ => None
           }
-          mk(TEIterFold(target_typed, init_typed, fun_typed), acc_ty)
-        }
-        other =>
-          raise FrontendError(
-            "'.fold()' function must be a function value, found \{res_name(other)}",
+        None => None
+      }
+      match target_typed {
+        None =>
+          // Re-dispatch as a plain dot call so the declared
+          // `Type::fold` resolves through the ordinary
+          // `SMethodCall` path (which keeps this arm free of a
+          // call cycle through `check_builtin_method_call`).
+          check_expr_mut_try(
+            SMethodCall(target, "fold", [fun], [("init", init, false)]),
+            env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+            resume_ty, ctx, expected, in_try,
           )
+        Some(target_typed) => {
+          let target_typed = match target_typed.ty {
+            ResIter(_) => target_typed
+            ResArray(elem) | ResFixedArray(elem) | ResReadOnlyArray(elem) =>
+              mk(TEIter(target_typed), ResIter(elem))
+            _ => target_typed
+          }
+          let elem_ty = match target_typed.ty {
+            ResIter(elem) => elem
+            _ =>
+              raise FrontendError(
+                "internal typecheck error: '.fold()' receiver is not an Iter",
+              )
+          }
+          let init_typed = check_expr_mut_try(
+            init, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+            resume_ty, ctx, expected, in_try,
+          )
+          let acc_ty = init_typed.ty
+          let fun_typed = check_expr_mut_try(
+            fun, env, mut_env, loops, sigs, ret_ty, generic, records, seen, effects,
+            resume_ty, ctx, expected, in_try,
+          )
+          match fun_typed.ty {
+            ResFn(params, ret, err_ty) => {
+              if params.length() != 2 ||
+                !res_eq(params[0], acc_ty) ||
+                !res_eq(params[1], elem_ty) ||
+                !res_eq(ret, acc_ty) {
+                raise FrontendError(
+                  "'.fold()' function must take ( \{res_name(acc_ty)}, \{res_name(elem_ty)} ) and return \{res_name(acc_ty)}, found \{res_name(fun_typed.ty)}",
+                )
+              }
+              mk(TEIterFold(target_typed, init_typed, fun_typed), acc_ty)
+            }
+            other =>
+              raise FrontendError(
+                "'.fold()' function must be a function value, found \{res_name(other)}",
+              )
+          }
+        }
       }
     }
     SIterTakeWhile(target, fun) => {
